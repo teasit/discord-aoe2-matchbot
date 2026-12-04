@@ -1115,6 +1115,7 @@ if __name__ == "__main__":
             logging.FileHandler(filename=log_file, encoding="utf-8", mode="w"),
         ],
     )
+    logging.getLogger("discord.client").setLevel(logging.ERROR)
     logger_discord = logging.getLogger("discord")
 
     if LEGACY_DATABASE_FILE.exists() and not DATABASE_FILE.exists():
