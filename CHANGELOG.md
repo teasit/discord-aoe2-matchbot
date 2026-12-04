@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.0](https://github.com/teasit/discord-aoe2-matchbot/compare/v1.1.0...v1.2.0) (2026-12-04)
+
+
+### Features
+
+* introduce liquid template for the rendering of player stats in match posts ([1312fd1](https://github.com/teasit/discord-aoe2-matchbot/commit/1312fd1ad8fe5fbd68af411ee6f3c404861796de))
+
+
+### Bug Fixes
+
+* supress discord client warnings about pynacl not being installed (set general log level to error) ([6d6cf98](https://github.com/teasit/discord-aoe2-matchbot/commit/6d6cf9845150ac4cb858bfb308e1a0bc595e9397))
+
 ## [1.1.0](https://github.com/teasit/discord-aoe2-matchbot/compare/v1.0.0...v1.1.0) (2026-11-22)
 
 
