@@ -28,6 +28,7 @@ API references: [Relic Link community wiki](https://wiki.librematch.org/rlink/co
 | `matchbot/steam` | Steam login without 2FA (for the app ticket) and download of single files from the game's depot. |
 | `matchbot/maps` | Map string id → name, from the game's string table (downloaded from Steam, refreshed daily) with a bundled fallback. |
 | `matchbot/ui` | Renders the match card from a match and its state; no Discord state. |
+| `matchbot/statdisplay` | The user's Liquid stat row template (`MATCHBOT_STAT_TEMPLATE`) and legend (`MATCHBOT_STAT_LEGEND`): variables, validation, fallback to the default. |
 | `matchbot/config` | Loads `config.yaml` (which lobby types are posted). |
 
 Modules are imported as `matchbot.*` because the bot runs from `src/`; there is no package install.
@@ -50,6 +51,7 @@ Credentials are read from environment variables, then `data/.env`, then `.env` i
 | `MATCHBOT_CONFIG` | `config.yaml` in the data dir, else the repo root |
 | `MATCHBOT_LOG_LEVEL` | `INFO` |
 | `MATCHBOT_COMMAND_DELETE_AFTER` | `10` seconds (`0` keeps command replies) |
+| `MATCHBOT_STAT_TEMPLATE` / `MATCHBOT_STAT_LEGEND` | Liquid template of the stats row below each player and its legend, see the [README](README.md#stat-template) |
 | `MATCHBOT_UPDATE_CHECK` | `1`; hourly check for a newer GitHub release, shown in the bot's status (`0` = off) |
 | `MATCHBOT_WATCHDOG_SECONDS` | `300` seconds; the bot exits when its event loop is blocked this long, so Docker restarts it (`0` = off) |
 

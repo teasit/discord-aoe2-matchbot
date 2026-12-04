@@ -20,13 +20,16 @@ from matchbot.aoe2companion import Aoe2CompanionClient
 from matchbot.config import MatchBotConfig
 from matchbot.maps import MapNames
 from matchbot.rlink import LobbyScanner, RelicLinkClient
+from matchbot.statdisplay import LEGEND_ENV_VAR, TEMPLATE_ENV_VAR, StatDisplay
 from matchbot.steam import SteamThread
 from matchbot.ui import (
+    GAME_MODE_ID_TO_NAME,
     MatchState,
     build_match_view,
     elo_gap,
     escape_name,
     match_summary,
+    sample_match,
     smurf_gaps,
 )
 from matchbot.version import PROJECT_URL, current_version, is_newer, latest_release
@@ -61,6 +64,10 @@ COMMAND_DELETE_AFTER_SECONDS = float(
 # The process exits when the event loop has been blocked this long, so the
 # container's restart policy starts it again; 0 disables the watchdog.
 WATCHDOG_SECONDS = float(os.environ.get("MATCHBOT_WATCHDOG_SECONDS", "300"))
+# Liquid template of the stat row below each player and the text explaining
+# it; unset = default, an empty legend hides it. See README.
+STAT_TEMPLATE = os.environ.get(TEMPLATE_ENV_VAR)
+STAT_LEGEND = os.environ.get(LEGEND_ENV_VAR)
 # Checks GitHub for a newer release and shows it in the bot's status; 0 = off.
 UPDATE_CHECK = os.environ.get("MATCHBOT_UPDATE_CHECK", "1") != "0"
 
@@ -85,7 +92,19 @@ COMMAND_DESC = {
     "set_smurf_max_diff": "Warns in a thread when a player is this far below their all-time high 1v1 Elo (0 = off).",
     "ban": "Adds a player to the banlist by SteamID64 or Relic Link profile ID.",
     "unban": "Removes a player from the banlist by SteamID64 or Relic Link profile ID.",
+    "test": "Shows an example match, to try out the stat template (only visible to you).",
 }
+# Game modes and states of the /test command.
+TEST_MODES = (6, 7, 8, 9, 18, 19, 20, 21, 26, 27, 28, 29)
+INVITE_PERMISSIONS = discord.Permissions(
+    view_channel=True,
+    send_messages=True,
+    embed_links=True,
+    read_message_history=True,
+    create_public_threads=True,
+    send_messages_in_threads=True,
+)
+INVITE_SCOPES = ("bot", "applications.commands")
 PLAYER_ID_DESC = "SteamID64 (17 digits) or Relic Link profile ID"
 # PROJECT_URL (matchbot.version) is appended to the application description
 # (the bot's "About Me") on startup, so every instance links back to the project.
@@ -186,6 +205,7 @@ class AoeMatchBot(discord.Client):
         rlink_client: RelicLinkClient,
         db_file: str | Path = DATABASE_FILE,
         config: MatchBotConfig | None = None,
+        stat_display: StatDisplay | None = None,
     ):
         discord.Client.__init__(
             self,
@@ -208,6 +228,9 @@ class AoeMatchBot(discord.Client):
         self.authentication_task = None
         self.tree = discord.app_commands.CommandTree(self)
 
+        self.stat_display = stat_display or StatDisplay(
+            STAT_TEMPLATE, STAT_LEGEND, self.logger
+        )
         self.config = config or MatchBotConfig()
         self.logger.info(
             "Tracked lobby types: " + ", ".join(sorted(self.config.tracked_lobby_types))
@@ -266,6 +289,27 @@ class AoeMatchBot(discord.Client):
         async def unban_callback(interaction: discord.Interaction, player_id: str):
             return await self._unban(interaction, player_id)
 
+        @self.tree.command(name="test", description=COMMAND_DESC["test"])
+        @discord.app_commands.describe(
+            mode="Game mode of the example match", state="State of the example match"
+        )
+        @discord.app_commands.choices(
+            mode=[
+                discord.app_commands.Choice(name=GAME_MODE_ID_TO_NAME[mode], value=mode)
+                for mode in TEST_MODES
+            ],
+            state=[
+                discord.app_commands.Choice(name=state.value, value=state.value)
+                for state in MatchState
+            ],
+        )
+        async def test_callback(
+            interaction: discord.Interaction,
+            mode: int = TEST_MODES[0],
+            state: str = MatchState.LIVE.value,
+        ):
+            return await self._test(interaction, mode, MatchState(state))
+
         @self.tree.command(name="list", description=COMMAND_DESC["list"])
         async def list_callback(interaction: discord.Interaction):
             return await self._list_steam_ids(interaction)
@@ -309,8 +353,16 @@ class AoeMatchBot(discord.Client):
         if WATCHDOG_SECONDS > 0:
             threading.Thread(target=watch, name="watchdog", daemon=True).start()
 
+    def invite_url(self) -> str:
+        return discord.utils.oauth_url(
+            self.application_id or self.user.id,
+            permissions=INVITE_PERMISSIONS,
+            scopes=INVITE_SCOPES,
+        )
+
     async def on_ready(self):
         self.logger.info(f"{self.user} ready.")
+        self.logger.info(f"Invite the bot to a server: {self.invite_url()}")
         await self.tree.sync()
         await self._ensure_project_link()
         await self._update_presence()
@@ -511,7 +563,7 @@ class AoeMatchBot(discord.Client):
                     f"({'started' if lobby.started else 'players matched, not started yet'}, "
                     f"first seen {seen_seconds:.0f} s before posting), "
                     f"posted to {len(announcement.messages)} channel(s):\n"
-                    + match_summary(match, announcement.map_info)
+                    + match_summary(match, announcement.map_info, self.stat_display)
                 )
             except Exception:
                 # Never let one bad post stop the analysis loop.
@@ -566,6 +618,7 @@ class AoeMatchBot(discord.Client):
             state,
             announcement.matched_timestamp,
             announcement.map_info,
+            display=self.stat_display,
         )
         for message in announcement.messages:
             try:
@@ -636,7 +689,9 @@ class AoeMatchBot(discord.Client):
 
         def apply_quickplay_stats(stats: dict):
             for player in match.players:
-                player.quickplay = stats.get(player.profile_id)
+                quickplay = stats.get(player.profile_id)
+                player.quickplay_solo = quickplay.solo if quickplay else None
+                player.quickplay_team = quickplay.team if quickplay else None
 
         try:
             apply_quickplay_stats(
@@ -661,7 +716,13 @@ class AoeMatchBot(discord.Client):
         )
         state = MatchState.LIVE if match.start_timestamp else MatchState.MATCHED
         announcement.state = state
-        view = build_match_view(match, state, announcement.matched_timestamp, map_info)
+        view = build_match_view(
+            match,
+            state,
+            announcement.matched_timestamp,
+            map_info,
+            display=self.stat_display,
+        )
         # Only warn when a tracked player is on the weaker side of the gap.
         gap = elo_gap(match)
         gap_diff = None
@@ -752,6 +813,25 @@ class AoeMatchBot(discord.Client):
             await message.reply(text)
         except Exception as e:
             self.logger.error(f"Failed to post alerts: {e}")
+
+    async def _test(
+        self,
+        interaction: discord.Interaction,
+        game_mode_id: int,
+        state: MatchState,
+    ):
+        """Shows an example match with the configured stat template, only to
+        the user who asked for it."""
+        match = sample_match(game_mode_id, state)
+        self.logger.info(
+            f"/test mode={game_mode_id} state={state.value} by {interaction.user} "
+            f"in #{interaction.channel}:\n"
+            + match_summary(match, display=self.stat_display)
+        )
+        await interaction.response.send_message(
+            view=build_match_view(match, state, display=self.stat_display),
+            ephemeral=True,
+        )
 
     async def _reply(self, interaction: discord.Interaction, content: str):
         """Answers a slash command and deletes the interaction (the reply,

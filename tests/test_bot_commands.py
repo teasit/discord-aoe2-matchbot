@@ -3,10 +3,12 @@
 import json
 
 import pytest
-from conftest import FakeChannel, FakeInteraction, drain
+from conftest import FakeChannel, FakeInteraction, drain, view_text
 
 import aoe_matchbot
 from aoe_matchbot import AoeMatchBotDatabase
+from matchbot.statdisplay import StatDisplay
+from matchbot.ui import MatchState, game_mode_name, sample_match
 
 STEAM_ID = 76561198000000001
 STEAM_ID_2 = 76561198000000002
@@ -49,6 +51,7 @@ def test_all_commands_registered(bot):
         "set_smurf_max_diff",
         "ban",
         "unban",
+        "test",
     }
     for command in bot.tree.get_commands():
         assert command.description
@@ -58,6 +61,40 @@ async def test_command_callbacks_are_wired(bot, channel):
     i = interaction(channel, "join")
     await bot.tree.get_command("join").callback(i)
     assert bot.database.channel_ids == [1]
+
+
+async def test_invite_url_has_scopes_and_permissions(bot):
+    bot._connection.application_id = 1234
+    url = bot.invite_url()
+    assert "client_id=1234" in url
+    assert "scope=bot+applications.commands" in url
+    assert "permissions=" in url
+
+
+# --- test -----------------------------------------------------------------------
+
+
+async def test_test_command_shows_example_match_only_to_caller(bot, channel):
+    bot.stat_display = StatDisplay("{{ ELO_RM_SOLO }}/{{ WR_QP_ALL }}", "My legend")
+    i = interaction(channel, "test")
+    await bot.tree.get_command("test").callback(i, 8, "finished")
+    assert i.response.ephemeral
+    text = view_text(i.response.views[0])
+    assert "Ranked 3v3" in text
+    assert text.count("Sample Player") == 6
+    assert "`2150/60`" in text
+    assert ":crown:" in text and ":skull:" in text
+    assert "-# My legend" in text
+    assert channel.messages == []
+
+
+@pytest.mark.parametrize("mode", [6, 7, 8, 9, 18, 21, 26, 29])
+def test_sample_matches_have_two_full_teams(mode):
+    match = sample_match(mode, MatchState.LIVE)
+    size = int(game_mode_name(match)[-3])
+    assert [len(t) for t in match.teams.values()] == [size, size]
+    assert len(match.players) == 2 * size
+    assert match.start_timestamp
 
 
 # --- join / leave ---------------------------------------------------------------

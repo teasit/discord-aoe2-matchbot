@@ -22,6 +22,7 @@ from matchbot.rlink import (  # noqa: E402
     Lobby,
     ObservableMatch,
     Profile,
+    QuickPlayStats,
     UserStats,
 )
 
@@ -206,7 +207,7 @@ class FakeScanner:
 class FakeAoe2Companion:
     def __init__(self):
         self.maps = {"Arabia": "https://img/arabia.png"}
-        self.quickplay: dict[int, LeaderboardStats] = {}
+        self.quickplay: dict[int, QuickPlayStats] = {}
         self.colors: dict[int, int] | None = None
         self.result: tuple[int, dict[int, bool]] | None = None
         # Set to an asyncio.Event to make Quick Play stats slow.
@@ -317,6 +318,8 @@ class FakeResponse:
         self.done = False
         self.deferred = False
         self.sent: list[str] = []
+        self.views: list = []
+        self.ephemeral = False
 
     def is_done(self):
         return self.done
@@ -325,9 +328,15 @@ class FakeResponse:
         self.done = True
         self.deferred = True
 
-    async def send_message(self, content, suppress_embeds=False):
+    async def send_message(
+        self, content=None, suppress_embeds=False, view=None, ephemeral=False
+    ):
         self.done = True
-        self.sent.append(content)
+        self.ephemeral = ephemeral
+        if view is not None:
+            self.views.append(view)
+        else:
+            self.sent.append(content)
 
 
 class FakeFollowup:

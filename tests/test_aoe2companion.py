@@ -61,7 +61,7 @@ async def test_get_map_failure_is_none(client):
     assert await client.get_map("Arabia") is None
 
 
-async def test_quickplay_stats_summed_and_cached(client):
+async def test_quickplay_stats_split_and_cached(client):
     client.responses["/profiles/1"] = {
         "leaderboards": [
             {"leaderboardId": "qp_rm_1v1", "wins": 3, "losses": 1},
@@ -75,7 +75,8 @@ async def test_quickplay_stats_summed_and_cached(client):
     client.responses["/profiles/3"] = RuntimeError("down")
     result = await client.get_quickplay_stats([1, 2, 3])
     assert list(result) == [1]
-    assert (result[1].wins, result[1].losses) == (10, 10)
+    assert (result[1].solo.wins, result[1].solo.losses) == (3, 1)
+    assert (result[1].team.wins, result[1].team.losses) == (7, 9)
     await client.get_quickplay_stats([1, 2])
     # Players without Quick Play games are cached too, failures are not.
     assert client.requests.count("/profiles/1") == 1

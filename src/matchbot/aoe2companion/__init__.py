@@ -12,7 +12,7 @@ from http import HTTPStatus
 
 import aiohttp
 
-from matchbot.rlink import LeaderboardStats
+from matchbot.rlink import LeaderboardStats, QuickPlayStats
 
 API_URL = "https://data.aoe2companion.com/api"
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=5)
@@ -24,7 +24,8 @@ RATE_LIMIT_REQUESTS = 15
 RATE_LIMIT_WINDOW_SECONDS = 10
 RATE_LIMIT_RETRIES = 3
 # aoe2companion splits Quick Play into a 1v1 and a team (2v2-4v4) leaderboard.
-QUICKPLAY_LEADERBOARD_IDS = ("qp_rm_1v1", "qp_rm_team")
+QUICKPLAY_SOLO_LEADERBOARD_ID = "qp_rm_1v1"
+QUICKPLAY_TEAM_LEADERBOARD_ID = "qp_rm_team"
 
 # Lobby map file names that differ from aoe2companion's map names.
 MAP_NAME_ALIASES = {"scandanavia": "scandinavia"}
@@ -48,7 +49,7 @@ class Aoe2CompanionClient:
         self._request_times: collections.deque[float] = collections.deque()
         self._rate_limit_lock = asyncio.Lock()
         # profile_id -> (time, stats); None stats = no Quick Play games.
-        self._quickplay_cache: dict[int, tuple[float, LeaderboardStats | None]] = {}
+        self._quickplay_cache: dict[int, tuple[float, QuickPlayStats | None]] = {}
 
     async def _get(self, path: str, params: dict | None = None):
         if self._session is None:
@@ -155,11 +156,11 @@ class Aoe2CompanionClient:
 
     async def get_quickplay_stats(
         self, profile_ids: list[int]
-    ) -> dict[int, LeaderboardStats]:
-        """Wins and losses summed over all Quick Play formats (1v1 and team),
-        so their ratio is the win rate across all Quick Play games."""
+    ) -> dict[int, QuickPlayStats]:
+        """Quick Play wins and losses by profile ID, split into 1v1 and team
+        (2v2-4v4) games."""
 
-        async def get_stats(profile_id: int) -> LeaderboardStats | None:
+        async def get_stats(profile_id: int) -> QuickPlayStats | None:
             cached = self._quickplay_cache.get(profile_id)
             if cached and time.time() - cached[0] < QUICKPLAY_CACHE_SECONDS:
                 return cached[1]
@@ -168,17 +169,18 @@ class Aoe2CompanionClient:
             except Exception as e:
                 self.logger.warning(f"Failed to load aoe2companion profile: {e}")
                 return None
-            leaderboards = [
-                lb
-                for lb in profile.get("leaderboards", [])
-                if lb["leaderboardId"] in QUICKPLAY_LEADERBOARD_IDS
-            ]
-            stats = None
-            if leaderboards:
-                stats = LeaderboardStats(
-                    wins=sum(lb["wins"] for lb in leaderboards),
-                    losses=sum(lb["losses"] for lb in leaderboards),
+            leaderboards = {
+                lb["leaderboardId"]: LeaderboardStats(
+                    wins=lb["wins"], losses=lb["losses"]
                 )
+                for lb in profile.get("leaderboards", [])
+            }
+            stats = QuickPlayStats(
+                solo=leaderboards.get(QUICKPLAY_SOLO_LEADERBOARD_ID),
+                team=leaderboards.get(QUICKPLAY_TEAM_LEADERBOARD_ID),
+            )
+            if stats.solo is None and stats.team is None:
+                stats = None
             self._quickplay_cache[profile_id] = (time.time(), stats)
             return stats
 

@@ -14,11 +14,14 @@ from matchbot.rlink import (
     ObservableMatch,
     UserStats,
 )
+from matchbot.statdisplay import StatDisplay
 
+DEFAULT_DISPLAY = StatDisplay()
 REPLAY_REDIRECT_HANDLER_URL = "https://teasit.github.io/aoe2de-redirect"
 AOE2INSIGHTS_URL = "https://www.aoe2insights.com"
 
-# TODO: Extract this info instead from https://wiki.librematch.org/rlink/game/leaderboard/getavailableleaderboards
+# TODO: To be future-proof, might make sense to remove hardcoding and construct this mapping from
+# 'https://aoe-api.worldsedgelink.com/community/leaderboard/getAvailableLeaderboards?title=age2'
 GAME_MODE_ID_TO_NAME = {
     6: "Ranked 1v1",
     7: "Ranked 2v2",
@@ -159,33 +162,18 @@ def status_line(
     return f":green_circle: **Live** since <t:{start}:R>"
 
 
-def _rating_tag(letter: str, stats: LeaderboardStats | None) -> str:
-    if not stats or not stats.rating:
-        return f"{letter}:----"
-    return f"{letter}:{min(stats.rating, 9999):04d}"
+def stat_tags(
+    match: ObservableMatch, player: UserStats, display: StatDisplay | None = None
+) -> str:
+    """The player's stat row, `R:0660 | T:1100 | E:0300 | Q:35%` by default."""
+    return (display or DEFAULT_DISPLAY).row(player, is_team_game(match))
 
 
-def _winrate_tag(letter: str, stats: LeaderboardStats | None) -> str:
-    games = (stats.wins or 0) + (stats.losses or 0) if stats else 0
-    if not games:
-        return f"{letter}:--%"
-    return f"{letter}:{min(round(stats.wins / games * 100), 99):02d}%"
-
-
-def stat_tags(match: ObservableMatch, player: UserStats) -> str:
-    """`R:0660 | T:1100 | E:0300 | Q:35%`"""
-    ew = player.ew_team if is_team_game(match) else player.ew_solo
-    return " | ".join(
-        (
-            _rating_tag("R", player.solo),
-            _rating_tag("T", player.team),
-            _rating_tag("E", ew),
-            _winrate_tag("Q", player.quickplay),
-        )
-    )
-
-
-def match_summary(match: ObservableMatch, map_info: dict | None = None) -> str:
+def match_summary(
+    match: ObservableMatch,
+    map_info: dict | None = None,
+    display: StatDisplay | None = None,
+) -> str:
     """Plain-text version of the match card, for logs."""
     map_name = map_info["mapName"] if map_info else match.map_name
     region = match.server_region_code or "unknown"
@@ -197,32 +185,36 @@ def match_summary(match: ObservableMatch, map_info: dict | None = None) -> str:
         for player in players:
             number = f"P{player.color} " if player.color else ""
             lines.append(
-                f"    {stat_tags(match, player)}  {number}{player.name or 'Unknown'}"
+                f"    {stat_tags(match, player, display)}  {number}{player.name or 'Unknown'}"
                 f" (Relic ID {player.profile_id})"
             )
     return "\n".join(lines)
 
 
-def player_line(match: ObservableMatch, player: UserStats, state: MatchState) -> str:
-    """The linked player name, with `R:0660 | T:1100 | E:0300 | Q:35%` below it
-    (names are too long to share a row on mobile). Once the game finished a
-    crown or skull in front of the name marks winners and losers."""
-    tags = stat_tags(match, player)
+def player_line(
+    match: ObservableMatch,
+    player: UserStats,
+    state: MatchState,
+    display: StatDisplay | None = None,
+) -> str:
+    """The linked player name, with the stat row (`R:0660 | T:1100 | E:0300 |
+    Q:35%` by default) below it (names are too long to share a row on mobile).
+    Once the game finished a crown or skull in front of the name marks winners
+    and losers."""
+    tags = stat_tags(match, player, display)
     name = escape_name(player.name)
     profile_url = f"{AOE2INSIGHTS_URL}/user/relic/{player.profile_id}/"
     result = ""
     if state == MatchState.FINISHED and player.won is not None:
         result = ":crown: " if player.won else ":skull: "
     number = f"`{player.color}` " if player.color else ""
-    return f"{result}{number}[{name}]({profile_url})\n`{tags}`"
+    line = f"{result}{number}[{name}]({profile_url})"
+    return f"{line}\n`{tags}`" if tags else line
 
 
-def legend(match: ObservableMatch) -> str:
-    size = "team" if is_team_game(match) else "1v1"
-    return (
-        "-# R: Ranked 1v1 · T: Ranked team · "
-        f"E: Empire Wars {size} · Q: Quick Play win rate"
-    )
+def legend(match: ObservableMatch, display: StatDisplay | None = None) -> str:
+    """Empty when hidden."""
+    return (display or DEFAULT_DISPLAY).legend(is_team_game(match))
 
 
 def match_buttons(match: ObservableMatch, state: MatchState) -> ui.ActionRow:
@@ -249,6 +241,7 @@ def build_match_view(
     matched_timestamp: int | None = None,
     map_info: dict | None = None,
     now: int | None = None,
+    display: StatDisplay | None = None,
 ) -> ui.LayoutView:
     """`map_info` is an aoe2companion map ({"mapName", "imageUrl"})."""
     now = now or int(time.time())
@@ -271,16 +264,88 @@ def build_match_view(
     for players in team_players(match).values():
         items.append(ui.Separator())
         items.append(
-            ui.TextDisplay("\n".join(player_line(match, p, state) for p in players))
+            ui.TextDisplay(
+                "\n".join(player_line(match, p, state, display) for p in players)
+            )
         )
 
+    legend_text = legend(match, display)
+    if legend_text:
+        items.append(ui.TextDisplay(legend_text))
     view = ui.LayoutView(timeout=None)
     view.add_item(
         ui.Container(
             *items,
-            ui.TextDisplay(legend(match)),
             match_buttons(match, state),
             accent_colour=STATE_TO_COLOUR[state],
         )
     )
     return view
+
+
+def _sample_stats(index: int) -> UserStats:
+    """Player `index` (0-7) of a sample match: a mix of fully rated players,
+    new players, players without Quick Play games and ones without any stats."""
+    top = LeaderboardStats(rating=2150, wins=640, losses=410, highest_rating=2210)
+    mid = LeaderboardStats(rating=1050, wins=63, losses=57, highest_rating=1120)
+    low = LeaderboardStats(rating=640, wins=7, losses=13, highest_rating=700)
+    new = LeaderboardStats(wins=2, losses=0)
+    qp = LeaderboardStats(wins=120, losses=80)
+    qp_new = LeaderboardStats(wins=0, losses=4)
+    player = UserStats(
+        name=f"Sample Player {index + 1}",
+        steam_id="",
+        profile_id=index + 1,
+        color=index + 1,
+    )
+    match index % 8:
+        case 0:
+            player.solo, player.team = top, top
+            player.ew_solo, player.ew_team = mid, mid
+            player.quickplay_solo, player.quickplay_team = qp, qp
+        case 1:
+            player.solo, player.team = mid, low
+            player.quickplay_solo = qp
+        case 2:
+            player.solo, player.team, player.ew_solo = low, new, new
+            player.quickplay_team = qp_new
+        case 3:
+            player.solo = new
+        case 4:
+            player.solo, player.team, player.ew_team = mid, mid, low
+            player.quickplay_solo, player.quickplay_team = qp_new, qp
+        case 5:
+            player.team, player.ew_solo, player.ew_team = top, top, top
+        case 6:
+            player.solo, player.team = low, low
+            player.quickplay_team = qp
+        case _:
+            pass  # No stats at all.
+    return player
+
+
+def sample_match(game_mode_id: int, state: MatchState, now: int | None = None):
+    """An example match of the given game mode for trying out the stat
+    template, with varied (and some missing) stats."""
+    now = now or int(time.time())
+    size_match = re.search(r"(\d)v\d", GAME_MODE_ID_TO_NAME.get(game_mode_id, ""))
+    size = int(size_match.group(1)) if size_match else 1
+    players = [_sample_stats(i) for i in range(2 * size)]
+    teams = {
+        "0": [p.profile_id for p in players[:size]],
+        "1": [p.profile_id for p in players[size:]],
+    }
+    started = state in (MatchState.LIVE, MatchState.FINISHED)
+    if state == MatchState.FINISHED:
+        for player in players:
+            player.won = player.profile_id <= size
+    return ObservableMatch(
+        match_id=0,
+        map_name="Arabia",
+        teams=teams,
+        players=players,
+        game_mode_id=game_mode_id,
+        start_timestamp=now - 25 * 60 if started else 0,
+        finish_timestamp=now if state == MatchState.FINISHED else 0,
+        server_region_code="westeurope",
+    )

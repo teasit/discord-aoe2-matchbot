@@ -110,9 +110,9 @@ def test_smurf_gaps_sorted_largest_first():
 
 
 def test_stat_tags():
-    player = stats(1, solo=660, team=11100, wins=7, losses=13)
-    player.quickplay = LeaderboardStats(wins=1, losses=0)
-    assert stat_tags(make_match(), player) == "R:0660 | T:9999 | E:---- | Q:99%"
+    player = stats(1, solo=660, team=1100, wins=7, losses=13)
+    player.quickplay_solo = LeaderboardStats(wins=1, losses=0)
+    assert stat_tags(make_match(), player) == "R:0660 | T:1100 | E:---- | Q:99%"
     assert stat_tags(make_match(), stats(2)) == "R:---- | T:---- | E:---- | Q:--%"
 
 

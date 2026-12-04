@@ -58,6 +58,65 @@ Discord bot that posts Age of Empires II: DE matches of tracked players as soon 
 
 5. In Discord, run `/join` in the channel for match posts and `/add <player_id>` for each player to track (SteamID64 or Relic Link profile ID).
 
+## Configuration
+
+Set these as environment variables of the container or in the `.env` file next to your `compose.yaml` (environment variables win). On start the bot logs an invite link for your Discord server.
+
+| Variable | Description |
+|---|---|
+| `DISCORD_TOKEN` | **Required.** Bot token. |
+| `STEAM_USERNAME` | **Required.** Steam account name. |
+| `STEAM_PASSWORD` | **Required.** Steam password. |
+| `MATCHBOT_STAT_TEMPLATE` | [Liquid](https://shopify.github.io/liquid/) template of the stats row below each player, see [Stat template](#stat-template). Default: ranked 1v1 and team rating, Empire Wars rating, Quick Play win rate. |
+| `MATCHBOT_STAT_LEGEND` | Text below the players explaining the stats row. Unset: the legend of the default template, none with a custom template. Empty: no legend. |
+| `MATCHBOT_COMMAND_DELETE_AFTER` | Seconds until replies to slash commands are deleted. Default `10`, `0` keeps them. |
+| `MATCHBOT_UPDATE_CHECK` | `0` turns off the hourly check for a newer release shown in the bot's status. |
+| `MATCHBOT_LOG_LEVEL` | `INFO` (default), `DEBUG`, ... |
+| `MATCHBOT_WATCHDOG_SECONDS` | The bot exits (and Docker restarts it) when it hangs this long. Default `300`, `0` = off. |
+
+Which lobby types are posted (ranked, Quick Play, Empire Wars, custom, other) is set in an optional `config.yaml` in the data folder, see [`config.yaml`](config.yaml).
+
+### Stat template
+
+The row below each player's name is a [Liquid](https://shopify.github.io/liquid/) template that is rendered once per player. The default is
+
+```
+R:{{ ELO_RM_SOLO | default: '----' | prepend: '0000' | slice: -4, 4 }} | T:{{ ELO_RM_TEAM | default: '----' | prepend: '0000' | slice: -4, 4 }} | E:{% if IS_TEAM_GAME %}{{ ELO_EW_TEAM | default: '----' | prepend: '0000' | slice: -4, 4 }}{% else %}{{ ELO_EW_SOLO | default: '----' | prepend: '0000' | slice: -4, 4 }}{% endif %} | Q:{% if WR_QP_ALL %}{{ WR_QP_ALL | at_most: 99 | prepend: '00' | slice: -2, 2 }}%{% else %}--%{% endif %}
+```
+
+which looks like `R:0660 | T:1100 | E:0300 | Q:35%`. The variables are plain numbers, **without** padding or placeholders; you decide how they look.
+
+| Variable | Description |
+|---|---|
+| `ELO_RM_SOLO` | Ranked 1v1 rating |
+| `ELO_RM_TEAM` | Ranked team rating |
+| `ELO_EW_SOLO` | Empire Wars 1v1 rating |
+| `ELO_EW_TEAM` | Empire Wars team rating |
+| `WR_QP_SOLO` | Quick Play 1v1 win rate in whole percent |
+| `WR_QP_TEAM` | Quick Play team win rate |
+| `WR_QP_ALL` | Quick Play win rate over 1v1 and team games |
+| `WR_RM_SOLO` / `WR_RM_TEAM` / `WR_RM_ALL` | Same for Ranked |
+| `WR_EW_SOLO` / `WR_EW_TEAM` / `WR_EW_ALL` | Same for Empire Wars |
+| `GAMES_QP_SOLO` / `GAMES_QP_TEAM` / `GAMES_QP` | Quick Play games played (wins + losses): 1v1, team, both |
+| `GAMES_RM_SOLO` / `GAMES_RM_TEAM` / `GAMES_RM` | Same for Ranked |
+| `GAMES_EW_SOLO` / `GAMES_EW_TEAM` / `GAMES_EW` | Same for Empire Wars |
+| `GAMES_ALL` | Games played in Quick Play, Ranked and Empire Wars together |
+| `IS_TEAM_GAME` | `true` for team games (2v2 and up), `false` for 1v1 |
+
+A rating or win rate the player does not have (no rating, no games) is `nil`: print a placeholder with `default`, or test it with `{% if %}`. Game counts are `0` without games (note that `0` is truthy in Liquid, use `{% if GAMES_RM > 0 %}`). Some Liquid building blocks:
+
+| You want | Template |
+|---|---|
+| Placeholder | `{{ ELO_RM_SOLO \| default: '----' }}` |
+| Leading zeros (four digits, also keeps `----`) | `{{ ELO_RM_SOLO \| default: '----' \| prepend: '0000' \| slice: -4, 4 }}` |
+| Higher / lower of two | `{{ ELO_RM_SOLO \| at_least: ELO_RM_TEAM }}` / `at_most` (a missing value counts as 0) |
+| Average of two | `{{ ELO_RM_SOLO \| plus: ELO_RM_TEAM \| divided_by: 2 }}` |
+| Depending on the game size | `{% if IS_TEAM_GAME %}{{ ELO_RM_TEAM }}{% else %}{{ ELO_RM_SOLO }}{% endif %}` |
+
+In a `.env` file put the template in single quotes, in `compose.yaml` quote the whole `VAR: "..."` entry (or use a YAML block). A template that does not parse (syntax error, unknown filter or variable) is reported as an error in the container log (`docker logs matchbot`) and the default template is used instead. Run `/test` after changing it to see how it looks.
+
+The row is shown as one line of code under the name, so keep it short: long rows wrap on mobile. Line breaks and backticks are removed. Set `MATCHBOT_STAT_LEGEND` to explain your tags, for example `R: Ranked 1v1 · Q: Quick Play win rate`.
+
 ## Commands
 
 | Command | Description |
@@ -71,6 +130,7 @@ Discord bot that posts Age of Empires II: DE matches of tracked players as soon 
 | `/set_smurf_max_diff <max_diff>` | Warns in a thread when a player other than the tracked ones is more than this below their all-time high 1v1 Elo, a hint at a smurf account (per channel, `0` = off). |
 | `/ban <player_id> [comment]` | Adds a player to the banlist by SteamID64 or Relic Link profile ID; posts with this player get a warning thread. |
 | `/unban <player_id>` | Removes a player from the banlist (SteamID64 or Relic Link profile ID). |
+| `/test [mode] [state]` | Shows an example match (1v1 to 4v4 of Ranked, Quick Play or Empire Wars; matched, live, finished or dodged) with your [stat template](#stat-template), visible only to you. |
 
 ## License
 

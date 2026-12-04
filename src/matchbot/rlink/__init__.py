@@ -131,6 +131,18 @@ class LeaderboardStats:
     highest_rating: int = None
 
 
+def combine_stats(*stats: LeaderboardStats | None) -> LeaderboardStats | None:
+    """Wins and losses summed over the given leaderboards (None are skipped),
+    so their ratio is the win rate across all of their games."""
+    present = [s for s in stats if s is not None]
+    if not present:
+        return None
+    return LeaderboardStats(
+        wins=sum(s.wins or 0 for s in present),
+        losses=sum(s.losses or 0 for s in present),
+    )
+
+
 @dataclass
 class Profile:
     profile_id: int
@@ -157,11 +169,23 @@ class UserStats:
     ew_solo: LeaderboardStats = None
     ew_team: LeaderboardStats = None
     # Not provided by Relic Link (Quick Play has no leaderboard there).
-    quickplay: LeaderboardStats = None
+    quickplay_solo: LeaderboardStats = None
+    quickplay_team: LeaderboardStats = None
     # In-game player number (colour 1-8), only known after the game started.
     color: int | None = None
     # Whether the player won, only known after the game finished.
     won: bool | None = None
+
+    @property
+    def quickplay(self) -> LeaderboardStats | None:
+        """Quick Play 1v1 and team games combined."""
+        return combine_stats(self.quickplay_solo, self.quickplay_team)
+
+
+@dataclass
+class QuickPlayStats:
+    solo: LeaderboardStats | None = None
+    team: LeaderboardStats | None = None
 
 
 @dataclass

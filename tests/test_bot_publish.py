@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from conftest import FakeChannel, drain, make_match, stats, view_text
 
-from matchbot.rlink import LeaderboardStats
+from matchbot.rlink import LeaderboardStats, QuickPlayStats
 
 TRACKED = 1
 
@@ -44,14 +44,20 @@ async def test_missing_and_failing_channels_are_skipped(bot, channels):
 
 
 async def test_quickplay_stats_in_post(bot, channels):
-    bot.aoe2companion.quickplay = {TRACKED: LeaderboardStats(wins=3, losses=1)}
+    bot.aoe2companion.quickplay = {
+        TRACKED: QuickPlayStats(
+            solo=LeaderboardStats(wins=2, losses=1), team=LeaderboardStats(wins=1)
+        )
+    }
     await bot._publish_match_analysis(make_match(), [TRACKED])
     assert "Q:75%" in view_text(channels[1].messages[0].view)
 
 
 async def test_slow_quickplay_stats_are_edited_in(bot, channels):
     bot.QUICKPLAY_STATS_WAIT_SECONDS = 0.01
-    bot.aoe2companion.quickplay = {TRACKED: LeaderboardStats(wins=1, losses=1)}
+    bot.aoe2companion.quickplay = {
+        TRACKED: QuickPlayStats(solo=LeaderboardStats(wins=1, losses=1))
+    }
     bot.aoe2companion.quickplay_gate = asyncio.Event()
     await bot._publish_match_analysis(make_match(), [TRACKED])
     message = channels[1].messages[0]
