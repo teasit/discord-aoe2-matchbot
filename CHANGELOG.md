@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.3](https://github.com/teasit/discord-aoe2-matchbot/compare/v1.2.2...v1.2.3) (2026-12-16)
+
+
+### Bug Fixes
+
+* keep updating match posts after restarts and reconnects ([a8234f6](https://github.com/teasit/discord-aoe2-matchbot/commit/a8234f6330c947cfee4e7301779f65f2a08104ee))
+
 ## [1.2.2](https://github.com/teasit/discord-aoe2-matchbot/compare/v1.2.1...v1.2.2) (2026-12-16)
 
 
