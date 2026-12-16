@@ -147,11 +147,22 @@ class Announcement:
     """A published match post, updated as the match progresses."""
 
     match: rlink.ObservableMatch
-    messages: list[discord.Message]
+    # Partial after a restart, they can still be edited.
+    messages: list[discord.Message | discord.PartialMessage]
     matched_timestamp: int
     map_info: dict | None
     player_count: int
     state: MatchState = MatchState.MATCHED
+
+    def to_dict(self) -> dict:
+        return {
+            "match": asdict(self.match),
+            "messages": [[m.channel.id, m.id] for m in self.messages],
+            "matched_timestamp": self.matched_timestamp,
+            "map_info": self.map_info,
+            "player_count": self.player_count,
+            "state": self.state.value,
+        }
 
 
 @dataclass
@@ -239,6 +250,12 @@ class AoeMatchBot(discord.Client):
         self.logger.info(f"Loading database from {db_file}...")
         self.database_file = Path(db_file)
         self.database = AoeMatchBotDatabase.load(db_file)
+        # Posts of matches that are not over yet, by match ID. Saved, so that
+        # they are still updated after a restart. Not in the database, which
+        # older versions could not load with an additional field.
+        self.active_posts: dict[int, Announcement] = {}
+        self.active_posts_file = self.database_file.with_name("active_posts.json")
+        self._active_posts_restored = False
         self.logger.info("Database loaded.")
 
         @self.tree.command(name="join", description=COMMAND_DESC["join"])
@@ -367,7 +384,7 @@ class AoeMatchBot(discord.Client):
         await self._ensure_project_link()
         await self._update_presence()
         await self._restart_authentication_task()
-        await self._restart_analysis_task()
+        await self._ensure_analysis_task()
         if UPDATE_CHECK and (
             self.update_check_task is None or self.update_check_task.done()
         ):
@@ -423,7 +440,7 @@ class AoeMatchBot(discord.Client):
         self.logger.info(f"{self.user} resumed.")
         await self._update_presence()
         await self._restart_authentication_task()
-        await self._restart_analysis_task()
+        await self._ensure_analysis_task()
 
     async def close(self):
         await self._save_database()
@@ -436,15 +453,72 @@ class AoeMatchBot(discord.Client):
         await self.rlink_client.logout()
         await discord.Client.close(self)
 
-    async def _restart_analysis_task(self):
-        if (
-            self.analysis_task
-            and not self.analysis_task.cancelled()
-            and not self.analysis_task.done()
-        ):
-            self.analysis_task.cancel()
+    async def _ensure_analysis_task(self):
+        """Starts the analysis unless it is running. It does not depend on the
+        Discord connection, and restarting it on every reconnect would drop
+        matches while they are posted and forget posts that wait for their
+        match to start, which then stay "Matched" forever."""
+        if self.analysis_task and not self.analysis_task.done():
+            return
+        if not self._active_posts_restored:
+            self._active_posts_restored = True
+            await self._restore_active_posts()
         self.analysis_task = self.loop.create_task(self._analysis_task())
         self.logger.debug("Started analysis task.")
+
+    def _save_active_posts(self):
+        data = [post.to_dict() for post in self.active_posts.values()]
+        try:
+            self.active_posts_file.parent.mkdir(exist_ok=True, parents=True)
+            # Replaced in one step: a restart must not leave half a file.
+            temp_file = self.active_posts_file.with_suffix(".tmp")
+            temp_file.write_text(json.dumps(data))
+            temp_file.replace(self.active_posts_file)
+        except Exception as e:
+            self.logger.error(f"Failed to save the active posts: {e!r}")
+
+    def _forget_active_post(self, announcement: Announcement):
+        if self.active_posts.pop(int(announcement.match.match_id), None):
+            self._save_active_posts()
+
+    async def _restore_active_posts(self):
+        """Takes up the posts of matches that were not over when the bot was
+        stopped. Matches that had not started are picked up by the analysis."""
+        if not self.active_posts_file.exists():
+            return
+        try:
+            entries = json.loads(self.active_posts_file.read_text())
+        except Exception as e:
+            self.logger.error(f"Failed to load the active posts: {e!r}")
+            return
+        for entry in entries:
+            try:
+                messages = []
+                for channel_id, message_id in entry["messages"]:
+                    if channel := self.get_channel(channel_id):
+                        messages.append(channel.get_partial_message(message_id))
+                announcement = Announcement(
+                    match=rlink.ObservableMatch.from_dict(entry["match"]),
+                    messages=messages,
+                    matched_timestamp=entry["matched_timestamp"],
+                    map_info=entry["map_info"],
+                    player_count=entry["player_count"],
+                    state=MatchState(entry["state"]),
+                )
+            except Exception as e:
+                self.logger.error(f"Failed to restore an active post: {e!r}")
+                continue
+            if not messages:
+                continue
+            match_id = int(announcement.match.match_id)
+            self.active_posts[match_id] = announcement
+            self.logger.info(
+                f"Following match {match_id} again ({announcement.state.value})."
+            )
+            if announcement.state == MatchState.LIVE:
+                # The edit may not have been made before the restart.
+                await self._update_announcement(announcement, MatchState.LIVE)
+                self._schedule_live_updates(announcement)
 
     async def _restart_authentication_task(self):
         if (
@@ -474,10 +548,20 @@ class AoeMatchBot(discord.Client):
             await asyncio.sleep(rlink.API_AUTH_RECOMMENDED_INTERVAL)
 
     async def _analysis_task(self):
-        state = AnalysisState()
+        state = AnalysisState(
+            unstarted_announcements={
+                match_id: announcement
+                for match_id, announcement in self.active_posts.items()
+                if announcement.state == MatchState.MATCHED
+            }
+        )
         while True:
             await asyncio.sleep(self.LOBBY_SCAN_INTERVAL_SECONDS)
-            await self._analyse_lobbies(state)
+            try:
+                await self._analyse_lobbies(state)
+            except Exception:
+                # Keep the state, the next scan continues with it.
+                self.logger.exception("Lobby analysis failed.")
 
     async def _analyse_lobbies(self, state: AnalysisState):
         """One scan: finds lobbies of tracked players, posts them once they
@@ -598,9 +682,14 @@ class AoeMatchBot(discord.Client):
                     announcement.match.map_name = map_name
                     announcement.map_info = await self.aoe2companion.get_map(map_name)
                     map_changed = True
-            if lobby and lobby.started:
+            start_timestamp = lobby.start_timestamp if lobby else None
+            if not lobby:
+                # Dodged, or started and even finished while the bot was not
+                # running. aoe2companion only knows matches that were played.
+                start_timestamp = await self.aoe2companion.get_match_start(match_id)
+            if start_timestamp is not None:
                 del announcements[match_id]
-                announcement.match.start_timestamp = lobby.start_timestamp
+                announcement.match.start_timestamp = start_timestamp
                 self.logger.info(f"Match {match_id} started.")
                 await self._update_announcement(announcement, MatchState.LIVE)
                 self._schedule_live_updates(announcement)
@@ -616,6 +705,8 @@ class AoeMatchBot(discord.Client):
 
     async def _update_announcement(self, announcement: Announcement, state: MatchState):
         announcement.state = state
+        if int(announcement.match.match_id) in self.active_posts:
+            self._save_active_posts()
         view = build_match_view(
             announcement.match,
             state,
@@ -628,6 +719,8 @@ class AoeMatchBot(discord.Client):
                 await message.edit(view=view)
             except Exception as e:
                 self.logger.error(f"Failed to edit message: {e}")
+        if state in (MatchState.DODGED, MatchState.FINISHED):
+            self._forget_active_post(announcement)
 
     def _run_in_background(self, coroutine):
         # Keep a reference, asyncio only holds weak references to tasks.
@@ -666,6 +759,7 @@ class AoeMatchBot(discord.Client):
                     await self._update_announcement(announcement, MatchState.FINISHED)
                     return
             self.logger.info(f"No result for match {match.match_id}.")
+            self._forget_active_post(announcement)
 
         async def update():
             await update_player_numbers()
@@ -750,6 +844,8 @@ class AoeMatchBot(discord.Client):
                 self.logger.error(f"Failed to post to channel {channel_id}: {e}")
                 continue
             announcement.messages.append(message)
+            self.active_posts[int(match.match_id)] = announcement
+            self._save_active_posts()
             alerts = list(ban_alerts)
             smurf_max_diff = self.database.smurf_max_diff.get(str(channel_id))
             smurf_alerts = [

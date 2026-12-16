@@ -123,3 +123,16 @@ async def test_resync_never_moves_back(newest):
     scanner._last_resync = float("-inf")
     await scanner.scan()
     assert scanner.newest_match_id == 1120
+
+
+async def test_extra_ids_are_scanned_without_newest_id(newest):
+    newest.value = None
+    calls = []
+
+    class Client:
+        async def get_lobbies_by_match_ids(self, match_ids):
+            calls.append(match_ids)
+            return []
+
+    await LobbyScanner(Client()).scan([7])
+    assert calls == [[7]]

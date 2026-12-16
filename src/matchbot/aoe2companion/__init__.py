@@ -136,6 +136,15 @@ class Aoe2CompanionClient:
         }
         return colors or None
 
+    async def get_match_start(self, match_id: int) -> int | None:
+        """Start timestamp. None if aoe2companion does not know the match,
+        like those that were dodged."""
+        match = await self._get_match(match_id)
+        if not match or not match.get("started"):
+            return None
+        started = datetime.fromisoformat(match["started"].replace("Z", "+00:00"))
+        return int(started.timestamp())
+
     async def get_match_result(
         self, match_id: int
     ) -> tuple[int, dict[int, bool]] | None:

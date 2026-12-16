@@ -185,3 +185,11 @@ async def test_rate_limiter_waits_when_window_is_full(monkeypatch):
     # The third request had to wait for the first to leave the window.
     assert time.monotonic() - start >= 0.2
     assert len(client._request_times) == 2
+
+
+async def test_match_start(client):
+    client.responses["/matches/5"] = {**MATCH, "started": "2026-11-22T12:00:00.000Z"}
+    started = await client.get_match_start(5)
+    assert started == int(datetime(2026, 11, 22, 12, 0, tzinfo=UTC).timestamp())
+    client.responses["/matches/5"] = RuntimeError("404")
+    assert await client.get_match_start(5) is None
