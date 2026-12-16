@@ -2,6 +2,7 @@
 match (matched -> live / dodged -> finished)."""
 
 import asyncio
+import json
 
 import discord
 import pytest
@@ -18,7 +19,7 @@ from conftest import (
     view_text,
 )
 
-from aoe_matchbot import AnalysisState
+from aoe_matchbot import AnalysisState, AoeMatchBot, MatchState
 from matchbot import rlink
 from matchbot.rlink import LobbyType
 
@@ -308,3 +309,159 @@ async def test_analysis_task_runs_scans(bot, tracked, monkeypatch):
     task.cancel()
     assert len(bot.lobby_scanner.extra_ids_calls) >= 3
     assert len(posts(bot)) == 2
+
+
+@pytest.fixture
+async def running(bot, tracked, monkeypatch):
+    """The bot with its analysis task scanning continuously."""
+
+    async def nothing():
+        pass
+
+    monkeypatch.setattr(bot, "LOBBY_SCAN_INTERVAL_SECONDS", 0.001)
+    monkeypatch.setattr(bot, "_update_presence", nothing)
+    monkeypatch.setattr(bot, "_restart_authentication_task", nothing)
+    bot.loop = asyncio.get_running_loop()
+    await bot.on_resumed()
+    yield bot
+    bot.analysis_task.cancel()
+
+
+async def eventually(condition):
+    async with asyncio.timeout(2):
+        while not condition():
+            await asyncio.sleep(0.001)
+
+
+async def test_reconnect_keeps_following_matched_posts(running, live_updates):
+    running.lobby_scanner.lobbies = [lobby()]
+    await eventually(lambda: len(posts(running)) == 2)
+    await running.on_resumed()
+    running.lobby_scanner.lobbies = [lobby(start=START)]
+    await eventually(lambda: live_updates)
+    assert "**Matched**" not in view_text(posts(running)[0].view)
+
+
+async def test_failed_scan_does_not_end_the_analysis(
+    running, live_updates, monkeypatch, caplog
+):
+    running.lobby_scanner.lobbies = [lobby()]
+    await eventually(lambda: len(posts(running)) == 2)
+
+    def fail(lobby):
+        raise RuntimeError("boom")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(running.map_names, "name", fail)
+        await asyncio.sleep(0.05)
+    running.lobby_scanner.lobbies = [lobby(start=START)]
+    await eventually(lambda: live_updates)
+    assert "boom" in caplog.text
+
+
+# --- restarts -----------------------------------------------------------------
+
+
+@pytest.fixture
+def restart(bot, rlink_client):
+    """Starts another bot on the files and channels of the first one, the way
+    the container does; returns it with the state its analysis begins with."""
+
+    async def restart():
+        other = AoeMatchBot(
+            rlink_client=rlink_client, db_file=bot.database_file, config=bot.config
+        )
+        other.lobby_scanner = bot.lobby_scanner
+        other.aoe2companion = bot.aoe2companion
+        other.channels = bot.channels
+        other.get_channel = bot.channels.get
+        other.PLAYER_NUMBER_POLL_INTERVAL_SECONDS = 0
+        other.MATCH_RESULT_POLL_INTERVAL_SECONDS = 0
+        other.PLAYER_NUMBER_POLL_ATTEMPTS = 1
+        other.MATCH_RESULT_POLL_ATTEMPTS = 1
+        await other._restore_active_posts()
+        return other, AnalysisState(
+            unstarted_announcements={
+                i: a
+                for i, a in other.active_posts.items()
+                if a.state == MatchState.MATCHED
+            }
+        )
+
+    return restart
+
+
+@pytest.fixture
+def saved(bot, tracked):
+    bot.database.save(bot.database_file)
+
+
+async def test_restart_before_the_start(bot, state, saved, restart):
+    await scan(bot, state, lobby())
+    other, other_state = await restart()
+    await scan(other, other_state, lobby(start=START))
+    assert other.lobby_scanner.extra_ids_calls[-1] == [500]
+    assert len(posts(bot)) == 2  # not posted again
+    for message in posts(bot):
+        assert "**Live**" in view_text(message.view)
+        assert "R:1000" in view_text(message.view)
+    other.aoe2companion.result = (START + 60, {TRACKED: True, OTHER: False})
+    await drain(other)
+    assert "**Finished**" in view_text(posts(bot)[0].view)
+    assert json.loads(other.active_posts_file.read_text()) == []
+
+
+async def test_match_over_before_the_restart_is_not_dodged(bot, state, saved, restart):
+    await scan(bot, state, lobby())
+    bot.aoe2companion.start = START
+    bot.aoe2companion.result = (START + 60, {TRACKED: True, OTHER: False})
+    other, other_state = await restart()
+    await scan(other, other_state)
+    await drain(other)
+    assert "**Finished**" in view_text(posts(bot)[0].view)
+
+
+async def test_dodge_during_the_restart(bot, state, saved, restart):
+    await scan(bot, state, lobby())
+    other, other_state = await restart()
+    await scan(other, other_state)
+    assert "**Cancelled**" in view_text(posts(bot)[0].view)
+    assert other.active_posts == {}
+
+
+async def test_restart_during_the_match(bot, state, saved, restart, live_updates):
+    await scan(bot, state, lobby(start=START))
+    bot.aoe2companion.result = (START + 60, {TRACKED: True, OTHER: False})
+    other, _ = await restart()
+    await drain(other)
+    assert "**Finished**" in view_text(posts(bot)[0].view)
+
+
+async def test_post_is_saved_before_the_alerts(bot, state, saved, monkeypatch):
+    bot.database.banlist = {str(OTHER): {"name": "B", "steam_id": None, "comment": ""}}
+    seen = []
+
+    async def post_alerts(*args):
+        seen.append(len(json.loads(bot.active_posts_file.read_text())))
+
+    monkeypatch.setattr(bot, "_post_alerts", post_alerts)
+    await scan(bot, state, lobby())
+    assert seen == [1, 1]
+
+
+@pytest.mark.parametrize("content", ["{broken", '[{"match": {}}]'])
+async def test_damaged_active_posts_do_not_stop_the_bot(bot, saved, restart, content):
+    bot.active_posts_file.write_text(content)
+    other, _ = await restart()
+    assert other.active_posts == {}
+
+
+async def test_active_posts_are_restored_once_on_startup(running, monkeypatch):
+    async def fail():
+        raise AssertionError("restored again")
+
+    monkeypatch.setattr(running, "_restore_active_posts", fail)
+    running.analysis_task.cancel()
+    await asyncio.sleep(0.01)
+    await running.on_resumed()
+    assert not running.analysis_task.done()

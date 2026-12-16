@@ -210,6 +210,7 @@ class FakeAoe2Companion:
         self.quickplay: dict[int, QuickPlayStats] = {}
         self.colors: dict[int, int] | None = None
         self.result: tuple[int, dict[int, bool]] | None = None
+        self.start: int | None = None
         # Set to an asyncio.Event to make Quick Play stats slow.
         self.quickplay_gate = None
 
@@ -225,6 +226,9 @@ class FakeAoe2Companion:
 
     async def get_player_colors(self, match_id):
         return self.colors
+
+    async def get_match_start(self, match_id):
+        return self.start
 
     async def get_match_result(self, match_id):
         return self.result
@@ -266,6 +270,7 @@ class FakeThread:
 
 class FakeMessage:
     def __init__(self, channel=None, content=None, view=None):
+        self.id = id(self)
         self.channel = channel
         self.content = content
         self.views = [view] if view is not None else []
@@ -311,6 +316,9 @@ class FakeChannel:
         message = FakeMessage(self, content, view)
         self.messages.append(message)
         return message
+
+    def get_partial_message(self, message_id):
+        return next(m for m in self.messages if m.id == message_id)
 
 
 class FakeResponse:

@@ -215,6 +215,22 @@ class ObservableMatch:
     def num_players(self) -> int:
         return len(self.players)
 
+    @staticmethod
+    def from_dict(data: dict) -> "ObservableMatch":
+        """Inverse of `dataclasses.asdict`, also after a trip through JSON."""
+
+        def user_stats(player: dict) -> UserStats:
+            return UserStats(
+                **{
+                    key: LeaderboardStats(**value) if isinstance(value, dict) else value
+                    for key, value in player.items()
+                }
+            )
+
+        return ObservableMatch(
+            **{**data, "players": [user_stats(p) for p in data["players"]]}
+        )
+
     def __repr__(self):
         return json.dumps(asdict(self), indent=2)
 
@@ -947,7 +963,9 @@ class LobbyScanner:
         if time.monotonic() - self._last_resync >= self.RESYNC_SECONDS:
             await self._resync()
         if self._newest_match_id is None:
-            return []
+            if not extra_match_ids:
+                return []
+            return await self._client.get_lobbies_by_match_ids(list(extra_match_ids))
         window = range(
             self._newest_match_id - self.IDS_BEHIND,
             self._newest_match_id + self.IDS_AHEAD,
