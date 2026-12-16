@@ -15,9 +15,8 @@ from pathlib import Path
 
 import aiohttp
 from mgz.fast.header import parse as mgz_parse
-from steam.enums import EResult
 
-from matchbot.steam import SteamClientWithout2FA, SteamThread
+from matchbot.steam import SteamClientWithout2FA, SteamThread, SteamUnavailableError
 
 # https://wiki.librematch.org/rlink/usage
 API_URL = "https://aoe-api.worldsedgelink.com"
@@ -334,7 +333,9 @@ class RecentMatch:
 
 class RelicLinkClient:
     TICKET_AGE_MAX_SEC = 4 * 60
+    # Wait after a failed login, doubled with every further failure.
     LOGIN_RETRY_SECONDS = 10
+    LOGIN_RETRY_MAX_SECONDS = 3 * 60
 
     logger: logging.Logger
 
@@ -353,6 +354,7 @@ class RelicLinkClient:
         self._alias = ""
         self._app_ticket = AppTicket("", 0)
         self._last_login_attempt = float("-inf")
+        self._login_failures = 0  # since the last successful login
         self._session = None
         self.logger = logger or logging.getLogger()
 
@@ -384,11 +386,28 @@ class RelicLinkClient:
         Returns the server response JSON on success.
         """
         self._last_login_attempt = time.monotonic()
-        app_ticket = await self._authenticate()
-        if not app_ticket:
-            raise RelicLinkAuthenticationError(
-                "Steam login failed, no app ticket for Relic Link."
+        try:
+            result = await self._login()
+        except SteamUnavailableError as e:
+            self._login_failures += 1
+            self.logger.warning(
+                f"{e}, cannot log in to Relic Link. "
+                f"Retrying in {self._login_retry_delay} s."
             )
+            raise RelicLinkNotLoggedInError(str(e)) from e
+        except Exception:
+            self._login_failures += 1
+            raise
+        if self._login_failures:
+            self.logger.info(
+                "Logged in to Relic Link again after "
+                f"{self._login_failures} failed attempt(s)."
+            )
+            self._login_failures = 0
+        return result
+
+    async def _login(self) -> str:
+        app_ticket = await self._authenticate()
 
         auth = app_ticket.ticket
         steam_id = self._steam_id
@@ -458,22 +477,37 @@ class RelicLinkClient:
         self._app_ticket = None
         self._reliclink_session = None
 
-    async def _ensure_logged_in(self):
-        """Logs in when there is no valid session. After a failed login the
-        next attempt waits LOGIN_RETRY_SECONDS instead of retrying on every
-        API call."""
-        if self._reliclink_session is not None and self._ticket_is_valid():
-            return
+    @property
+    def login_failing(self) -> bool:
+        return self._login_failures > 0
+
+    @property
+    def _login_retry_delay(self) -> int:
+        delay = self.LOGIN_RETRY_SECONDS
+        for _ in range(self._login_failures - 1):
+            delay *= 2
+            if delay >= self.LOGIN_RETRY_MAX_SECONDS:
+                return self.LOGIN_RETRY_MAX_SECONDS
+        return delay
+
+    async def refresh_login(self):
+        """Logs in anew, also with a valid session. After a failed login,
+        raises RelicLinkNotLoggedInError until the retry delay has passed."""
         since_last_attempt = time.monotonic() - self._last_login_attempt
         if (
-            self._reliclink_session is None
-            and since_last_attempt < self.LOGIN_RETRY_SECONDS
-        ):
+            self._reliclink_session is None or self.login_failing
+        ) and since_last_attempt < self._login_retry_delay:
             raise RelicLinkNotLoggedInError(
                 "Not logged in to Relic Link, next login attempt in "
-                f"{self.LOGIN_RETRY_SECONDS - since_last_attempt:.0f} s."
+                f"{self._login_retry_delay - since_last_attempt:.0f} s."
             )
         await self.login()
+
+    async def _ensure_logged_in(self):
+        """Logs in when there is no valid session, see `refresh_login`."""
+        if self._reliclink_session is not None and self._ticket_is_valid():
+            return
+        await self.refresh_login()
 
     def _ticket_is_valid(self) -> bool:
         if not self._app_ticket:
@@ -483,23 +517,22 @@ class RelicLinkClient:
         )
         return ticket_age_sec < self.TICKET_AGE_MAX_SEC
 
-    async def _authenticate(self) -> AppTicket | None:
-        result = await self._steam.run(self._request_app_ticket)
-        if result is None:
-            return None
-        ticket, self._steam_id, self._alias = result
+    async def _authenticate(self) -> AppTicket:
+        ticket, self._steam_id, self._alias = await self._steam.run(
+            self._request_app_ticket
+        )
         self._app_ticket = AppTicket(ticket, int(asyncio.get_event_loop().time()))
         return self._app_ticket
 
     @staticmethod
     def _request_app_ticket(
         steam_client: SteamClientWithout2FA,
-    ) -> tuple[str, int, str] | None:
+    ) -> tuple[str, int, str]:
         """Encrypted app ticket (base64), SteamID64 and persona name of the
         Steam account, logging in first if needed. Blocking, runs in the
         Steam thread."""
-        if not steam_client.logged_on and steam_client.login() != EResult.OK:
-            return None
+        if not steam_client.logged_on:
+            steam_client.ensure_login()
         response = steam_client.get_encrypted_app_ticket(
             app_id=APP_ID, userdata=b"RLINK"
         )
