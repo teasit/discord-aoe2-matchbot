@@ -6,6 +6,7 @@ import time
 
 import pytest
 from conftest import advertisement_row
+from steam.enums import EResult
 
 from matchbot import rlink
 from matchbot.rlink import (
@@ -15,6 +16,7 @@ from matchbot.rlink import (
     RelicLinkNotLoggedInError,
     RelicLinkSession,
 )
+from matchbot.steam import SteamUnavailableError
 
 
 class FakeHTTPResponse:
@@ -138,6 +140,50 @@ async def test_failed_login_is_not_retried_immediately():
     with pytest.raises(RelicLinkNotLoggedInError):
         await client.get_advertisements([1])
     assert attempts == [1]
+
+
+class UnavailableSteam:
+    """SteamThread whose login fails because Steam is down."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def run(self, func, *args):
+        self.calls += 1
+        raise SteamUnavailableError(EResult.ServiceUnavailable)
+
+
+async def test_steam_outage_backs_off_with_one_warning_per_attempt(caplog):
+    steam = UnavailableSteam()
+    client = RelicLinkClient(steam=steam)
+    delays = []
+    for _ in range(7):
+        with pytest.raises(RelicLinkNotLoggedInError):
+            await client.refresh_login()
+        delays.append(client._login_retry_delay)
+        # Neither the scan nor the authentication task logs in before that.
+        for call in (client.refresh_login, lambda: client.get_advertisements([1])):
+            with pytest.raises(RelicLinkNotLoggedInError):
+                await call()
+        client._last_login_attempt -= delays[-1]
+    assert delays == [10, 20, 40, 80, 160, 180, 180]
+    assert steam.calls == 7
+    assert [r.levelname for r in caplog.records] == ["WARNING"] * 7
+    assert "Steam is unavailable (ServiceUnavailable)" in caplog.text
+
+
+async def test_successful_login_resets_the_backoff():
+    client = RelicLinkClient(steam=UnavailableSteam())
+    with pytest.raises(RelicLinkNotLoggedInError):
+        await client.login()
+    assert client.login_failing
+
+    async def succeed():
+        return "ok"
+
+    client._login = succeed
+    assert await client.login() == "ok"
+    assert not client.login_failing
 
 
 async def test_find_profiles_by_platform_id():

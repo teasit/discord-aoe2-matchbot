@@ -458,14 +458,17 @@ class AoeMatchBot(discord.Client):
 
     async def _authentication_task(self):
         while True:
-            if self.map_names.needs_refresh:
+            if self.map_names.needs_refresh and not self.rlink_client.login_failing:
                 try:
                     await self.rlink_client.steam.run(self.map_names.refresh)
                 except Exception as e:
                     self.logger.warning(f"Failed to refresh map names: {e!r}")
             try:
-                await self.rlink_client.login()
+                await self.rlink_client.refresh_login()
                 self.logger.debug("Logged in to Relic Link.")
+            except rlink.RelicLinkNotLoggedInError as e:
+                # The failed login itself was already logged.
+                self.logger.debug(str(e))
             except Exception as e:
                 self.logger.error(f"Relic Link login failed: {e!r}")
             await asyncio.sleep(rlink.API_AUTH_RECOMMENDED_INTERVAL)

@@ -23,9 +23,29 @@ from steam.protobufs import steammessages_auth_pb2 as auth_pb2
 from steam.steamid import SteamID
 from steam.utils import ip4_to_int
 
+# Results that say Steam cannot handle the login right now (maintenance, outage,
+# overloaded server), not that the credentials or the token are bad.
+UNAVAILABLE_RESULTS = frozenset(
+    {
+        EResult.NoConnection,
+        EResult.Busy,
+        EResult.Timeout,
+        EResult.ServiceUnavailable,
+        EResult.TryAnotherCM,
+    }
+)
+
 
 class SteamAuthError(Exception):
     pass
+
+
+class SteamUnavailableError(SteamAuthError):
+    """Steam is down or unreachable; the login is worth retrying later."""
+
+    def __init__(self, result: EResult):
+        self.result = result
+        super().__init__(f"Steam is unavailable ({result.name})")
 
 
 class SteamAuthenticationService:
@@ -50,12 +70,19 @@ class SteamAuthenticationService:
             ).decode()
         }
         url = f"{cls.API_URL}{method}/v1"
-        if http_get:
-            response = requests.get(url, params=data, timeout=20)
-        else:
-            response = requests.post(url, data=data, timeout=20)
+        try:
+            if http_get:
+                response = requests.get(url, params=data, timeout=20)
+            else:
+                response = requests.post(url, data=data, timeout=20)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            raise SteamUnavailableError(EResult.NoConnection) from e
+        if response.status_code >= 500:
+            raise SteamUnavailableError(EResult.ServiceUnavailable)
         response.raise_for_status()
         eresult = int(response.headers.get("x-eresult", EResult.OK))
+        if eresult in UNAVAILABLE_RESULTS:
+            raise SteamUnavailableError(EResult(eresult))
         if eresult != EResult.OK:
             raise SteamAuthError(f"{method} failed: {repr(EResult(eresult))}")
         result = response_cls()
@@ -200,6 +227,8 @@ class SteamClientWithout2FA(SteamClient):
         self._register_event_handlers()
 
     def login(self):  # pyright: ignore[reportIncompatibleMethodOverride]
+        """Result of the login. UNAVAILABLE_RESULTS are left to the caller to
+        report, other failures are logged here."""
         self.logger.debug(f"Logging in as {self.username}...")
         result = EResult.Fail
         for _ in range(2):
@@ -208,23 +237,40 @@ class SteamClientWithout2FA(SteamClient):
                     self._refresh_token = SteamAuthenticationService.get_refresh_token(
                         self.username, self.password
                     )
+                except SteamUnavailableError as e:
+                    return e.result
                 except Exception as e:
                     self.logger.error(f"Steam authentication failed: {e}")
                     return EResult.Fail
             result = self._login_with_refresh_token()
             if result == EResult.OK:
                 return result
+            if result in UNAVAILABLE_RESULTS:
+                # Says nothing about the token: keep it, so that retries during
+                # an outage do not each make new password logins.
+                self.logger.debug(f"Steam login: {result!r}")
+                continue
             # Token may have expired or been revoked, fetch a new one once.
             self._refresh_token = None
+        if result in UNAVAILABLE_RESULTS:
+            return result
         self.logger.error(f"Login failed: {repr(result)}")
         return result
+
+    def ensure_login(self):
+        """`login` that raises SteamUnavailableError or SteamAuthError."""
+        result = self.login()
+        if result in UNAVAILABLE_RESULTS:
+            raise SteamUnavailableError(result)
+        if result != EResult.OK:
+            raise SteamAuthError("Steam login failed.")
 
     def read_depot_file(self, app_id: int, path: str) -> bytes:
         """Downloads one file of an owned app from the Steam CDN, without
         installing the app. Logs in if needed and out again afterwards."""
         logged_in_here = not self.logged_on
-        if logged_in_here and self.login() != EResult.OK:
-            raise SteamAuthError("Steam login failed.")
+        if logged_in_here:
+            self.ensure_login()
         try:
             return DepotClient(self).read_file(app_id, path)
         finally:
@@ -239,7 +285,7 @@ class SteamClientWithout2FA(SteamClient):
             raise RuntimeError("Already logged on")
         connecting = self.connected or self._connecting
         if not connecting and not self.connect(retry=self.CONNECT_RETRIES):
-            return EResult.Fail
+            return EResult.NoConnection
         # wait_event returns the event's arguments, None on timeout.
         hello = self.channel_secured or self.wait_event(
             self.EVENT_CHANNEL_SECURED, timeout=10
@@ -273,9 +319,12 @@ class SteamClientWithout2FA(SteamClient):
         self.send(message)
 
         response = self.wait_msg(EMsg.ClientLogOnResponse, timeout=30)
-        if response and response.body.eresult == EResult.OK:
+        if response is None:
+            self.disconnect()
+            return EResult.Timeout
+        if response.body.eresult == EResult.OK:
             self.sleep(0.5)
-        return EResult(response.body.eresult) if response else EResult.Fail
+        return EResult(response.body.eresult)
 
     def _register_event_handlers(self):
         def event_handler(event: str):
