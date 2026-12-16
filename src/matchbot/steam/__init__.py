@@ -8,18 +8,23 @@ import zlib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
+import gevent.socket
+import gevent.ssl
 import requests
+import websocket
 import zstandard
 from Cryptodome.Cipher import PKCS1_v1_5
 from Cryptodome.PublicKey import RSA
 from steam.client import EResult, SteamClient
 from steam.client.cdn import CDNClient
-from steam.core.connection import TCPConnection
+from steam.core.cm import CMServerList
+from steam.core.connection import Connection
 from steam.core.crypto import symmetric_decrypt
 from steam.core.msg import MsgProto
 from steam.enums import EOSType
 from steam.enums.emsg import EMsg
 from steam.protobufs import steammessages_auth_pb2 as auth_pb2
+from steam.protobufs.steammessages_clientserver_login_pb2 import CMsgClientHello
 from steam.steamid import SteamID
 from steam.utils import ip4_to_int
 
@@ -41,11 +46,13 @@ class SteamAuthError(Exception):
 
 
 class SteamUnavailableError(SteamAuthError):
-    """Steam is down or unreachable; the login is worth retrying later."""
+    """Steam cannot be reached or turns logins away without judging the
+    credentials. Usually an outage, worth retrying later; if it persists while
+    Steam works elsewhere, Steam may have changed its login protocol."""
 
     def __init__(self, result: EResult):
         self.result = result
-        super().__init__(f"Steam is unavailable ({result.name})")
+        super().__init__(f"Steam login currently not possible ({result.name})")
 
 
 class SteamAuthenticationService:
@@ -192,21 +199,115 @@ class DepotClient(CDNClient):
         raise FileNotFoundError(f"{path} not found in the depots of app {app_id}.")
 
 
-class TCPConnectionWithTimeout(TCPConnection):
-    """`TCPConnection` whose connect gives up after CONNECT_TIMEOUT_SECONDS
-    instead of the OS default (about 2 minutes on Linux)."""
+class WebSocketConnection(Connection):
+    """CM connection over a TLS WebSocket, one binary frame per message.
 
+    The `steam` library only has TCP, on which the CMs stopped accepting
+    logons in December 2026. TLS replaces the library's own channel encryption.
+    The sockets are gevent's, so that waiting does not block other greenlets.
+    """
+
+    # For the TCP, TLS and WebSocket handshakes, each.
     CONNECT_TIMEOUT_SECONDS = 10
 
+    _websocket: websocket.WebSocket
+
+    def _new_socket(self):
+        # IPv4 only: the logon message contains the local address as IPv4.
+        self.socket = gevent.socket.socket(
+            gevent.socket.AF_INET, gevent.socket.SOCK_STREAM
+        )
+
     def _connect(self, server_addr):
-        self.socket.settimeout(self.CONNECT_TIMEOUT_SECONDS)
-        self.socket.connect(server_addr)
-        self.socket.settimeout(None)
+        host, port = server_addr
+        try:
+            self.socket.settimeout(self.CONNECT_TIMEOUT_SECONDS)
+            self.socket.connect(server_addr)
+            context = gevent.ssl.SSLContext(gevent.ssl.PROTOCOL_TLS_CLIENT)
+            context.load_default_certs()
+            self.socket = context.wrap_socket(self.socket, server_hostname=host)
+            self._websocket = websocket.create_connection(
+                f"wss://{host}:{port}/cmsocket/",
+                timeout=self.CONNECT_TIMEOUT_SECONDS,
+                socket=self.socket,
+            )
+            self._websocket.settimeout(None)
+        except (OSError, websocket.WebSocketException) as e:
+            self.socket.close()
+            # The only exception `Connection.connect` expects.
+            raise OSError(f"WebSocket connection failed: {e}") from e
+
+    def _reader_loop(self):
+        while True:
+            try:
+                opcode, data = self._websocket.recv_data()
+            except (OSError, websocket.WebSocketException):
+                opcode, data = websocket.ABNF.OPCODE_CLOSE, b""
+            if opcode == websocket.ABNF.OPCODE_CLOSE:
+                self.disconnect()
+                return
+            self.recv_queue.put(data)
+
+    def _writer_loop(self):
+        while True:
+            message = self.send_queue.get()
+            try:
+                self._websocket.send_binary(message)
+            except (OSError, websocket.WebSocketException):
+                self.disconnect()
+                return
+
+
+class WebSocketServerList(CMServerList):
+    """CM servers that accept WebSocket connections, as (host, port)."""
+
+    URL = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/"
+    MAX_AGE_SECONDS = 60 * 60
+    # Steam lists the best servers for the caller's location first.
+    MAX_SERVERS = 20
+
+    def bootstrap_from_webapi(self, cell_id=0):
+        params = {"cellid": cell_id, "cmtype": "websockets"}
+        try:
+            response = requests.get(self.URL, params=params, timeout=10)
+            response.raise_for_status()
+            servers = [
+                (host, int(port))
+                for host, _, port in (
+                    server["endpoint"].rpartition(":")
+                    for server in response.json()["response"]["serverlist"]
+                    if server["type"] == "websockets"
+                    and server["realm"] == "steamglobal"
+                )
+            ]
+        except (requests.RequestException, KeyError, ValueError) as e:
+            self._LOG.warning(f"Failed to get the Steam server list: {e!r}")
+            return False
+        if not servers:
+            return False
+        self.clear()
+        self.merge_list(servers[: self.MAX_SERVERS])
+        return True
+
+    def bootstrap_from_dns(self):
+        # Only knows TCP servers.
+        return False
+
+    def refresh(self):
+        """Gets a new list when the current one is old or used up. Keeps the
+        servers when that fails."""
+        usable = any(s["quality"] == self.Good for s in self.list.values())
+        if usable and time.time() - self.last_updated < self.MAX_AGE_SECONDS:
+            return
+        if not self.bootstrap_from_webapi() and not usable:
+            self.reset_all()
 
 
 class SteamClientWithout2FA(SteamClient):
     # CM servers tried per login (5-10 s each) before giving up.
     CONNECT_RETRIES = 3
+    PROTOCOL_VERSION = 65580
+    EMSG_CLIENT_HELLO = 9805
 
     logger: logging.Logger
     username: str = ""
@@ -219,7 +320,8 @@ class SteamClientWithout2FA(SteamClient):
         logger: logging.Logger | None = None,
     ):
         super().__init__()
-        self.connection = TCPConnectionWithTimeout()
+        self.connection = WebSocketConnection()
+        self.cm_servers = WebSocketServerList()
         self.username = username
         self.password = password
         self._refresh_token = None
@@ -277,23 +379,32 @@ class SteamClientWithout2FA(SteamClient):
             if logged_in_here:
                 self.logout()
 
+    def connect(self, *args, **kwargs):
+        self.cm_servers.refresh()
+        if not super().connect(*args, **kwargs):
+            return False
+        hello = CMsgClientHello(protocol_version=self.PROTOCOL_VERSION)
+        # The library does not know this message, hence the manual framing:
+        # message id with the protobuf flag, header length (no header), body.
+        self.connection.put_message(
+            struct.pack("<II", self.EMSG_CLIENT_HELLO | 0x80000000, 0)
+            + hello.SerializeToString()
+        )
+        # Encrypted by TLS, there is no handshake to wait for.
+        self.channel_secured = True
+        return True
+
+    def _handle_cm_list(self, msg):
+        """Ignores the servers sent after a logon, they are TCP servers."""
+
     def _pre_login(self) -> EResult:
-        """`SteamClient._pre_login` without its unbounded waits: `connect()`
-        retries forever by default and the wait for the disconnect after a
-        missing hello has no timeout, so a dropped connection blocked forever."""
+        """`SteamClient._pre_login` without its unbounded waits (`connect()`
+        retries forever by default)."""
         if self.logged_on:
             raise RuntimeError("Already logged on")
         connecting = self.connected or self._connecting
         if not connecting and not self.connect(retry=self.CONNECT_RETRIES):
             return EResult.NoConnection
-        # wait_event returns the event's arguments, None on timeout.
-        hello = self.channel_secured or self.wait_event(
-            self.EVENT_CHANNEL_SECURED, timeout=10
-        )
-        if hello is None:
-            # Some CMs do not send hello.
-            self.disconnect()
-            return EResult.TryAnotherCM
         return EResult.OK
 
     def _login_with_refresh_token(self) -> EResult:
@@ -304,7 +415,7 @@ class SteamClientWithout2FA(SteamClient):
 
         message = MsgProto(EMsg.ClientLogon)
         message.header.steamid = SteamID(type="Individual", universe="Public")
-        message.body.protocol_version = 65580
+        message.body.protocol_version = self.PROTOCOL_VERSION
         message.body.client_package_version = 1561159470
         message.body.client_os_type = EOSType.Windows10
         message.body.client_language = "english"

@@ -169,7 +169,7 @@ async def test_steam_outage_backs_off_with_one_warning_per_attempt(caplog):
     assert delays == [10, 20, 40, 80, 160, 180, 180]
     assert steam.calls == 7
     assert [r.levelname for r in caplog.records] == ["WARNING"] * 7
-    assert "Steam is unavailable (ServiceUnavailable)" in caplog.text
+    assert "Steam login currently not possible (ServiceUnavailable)" in caplog.text
 
 
 async def test_successful_login_resets_the_backoff():
