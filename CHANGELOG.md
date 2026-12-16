@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.2](https://github.com/teasit/discord-aoe2-matchbot/compare/v1.2.1...v1.2.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* connect to Steam over WebSocket, TCP logons are no longer accepted ([0413bc3](https://github.com/teasit/discord-aoe2-matchbot/commit/0413bc32cd1b0cc447363a8981aa8a59f6e38222))
+
 ## [1.2.1](https://github.com/teasit/discord-aoe2-matchbot/compare/v1.2.0...v1.2.1) (2026-12-16)
 
 
