@@ -19,17 +19,31 @@ import matchbot.rlink as rlink
 from matchbot.aoe2companion import Aoe2CompanionClient
 from matchbot.config import MatchBotConfig
 from matchbot.maps import MapNames
+from matchbot.queue import (
+    MODE_TO_LOBBY_TYPE,
+    SPECTATOR_DELAY_NOT_STARTED,
+    LadderStatsCache,
+    QueueMode,
+    QueueMonitor,
+    QueueTracker,
+)
 from matchbot.rlink import LobbyScanner, RelicLinkClient
 from matchbot.statdisplay import LEGEND_ENV_VAR, TEMPLATE_ENV_VAR, StatDisplay
 from matchbot.steam import SteamThread
 from matchbot.ui import (
     GAME_MODE_ID_TO_NAME,
+    QUEUE_MODE_TO_NAME,
     MatchState,
+    QueueModeButton,
     build_match_view,
+    build_queue_view,
+    build_search_view,
     elo_gap,
     escape_name,
     match_summary,
+    queue_player_messages,
     sample_match,
+    search_log_line,
     smurf_gaps,
 )
 from matchbot.version import PROJECT_URL, current_version, is_newer, latest_release
@@ -92,6 +106,7 @@ COMMAND_DESC = {
     "set_smurf_max_diff": "Warns in a thread when a player is this far below their all-time high 1v1 Elo (0 = off).",
     "ban": "Adds a player to the banlist by SteamID64 or Relic Link profile ID.",
     "unban": "Removes a player from the banlist by SteamID64 or Relic Link profile ID.",
+    "queue": "Shows how many players are searching and playing, by Elo.",
     "test": "Shows an example match, to try out the stat template (only visible to you).",
 }
 # Game modes and states of the /test command.
@@ -166,6 +181,34 @@ class Announcement:
 
 
 @dataclass
+class SearchPost:
+    """A post about a tracked player who is in the queue. Its messages become
+    the match post, or are deleted when the search is cancelled."""
+
+    session: rlink.Lobby
+    since: int
+    messages: list[discord.Message | discord.PartialMessage] = field(
+        default_factory=list
+    )
+    # Nothing is posted, the guessed mode is not a tracked lobby type.
+    ignored: bool = False
+    # The messages were taken over or deleted.
+    closed: bool = False
+    # Scans in a row that did not find the session.
+    missed: int = 0
+    last_refresh: float = float("-inf")
+    # Held while messages are sent, edited or handed over.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def to_dict(self) -> dict:
+        return {
+            "session": asdict(self.session),
+            "since": self.since,
+            "messages": [[m.channel.id, m.id] for m in self.messages],
+        }
+
+
+@dataclass
 class AnalysisState:
     """What the analysis loop keeps between scans."""
 
@@ -196,6 +239,9 @@ class AoeMatchBot(discord.Client):
     # Posts don't wait longer than this for Quick Play stats; slower ones
     # (aoe2companion rate limit) are edited into the post afterwards.
     QUICKPLAY_STATS_WAIT_SECONDS = 3
+    SEARCH_REFRESH_INTERVAL_SECONDS = 10
+    # A session missing in one scan only can be a hiccup of the API.
+    SEARCH_MISSED_SCANS = 2
     HEARTBEAT_INTERVAL_SECONDS = 30
     UPDATE_CHECK_INTERVAL_SECONDS = 60 * 60
 
@@ -234,6 +280,9 @@ class AoeMatchBot(discord.Client):
         self.rlink_client = rlink_client
         self.lobby_scanner = LobbyScanner(rlink_client)
         self.aoe2companion = Aoe2CompanionClient(logger=self.logger)
+        ladder_stats = LadderStatsCache(self.aoe2companion)
+        self.queue_monitor = QueueMonitor(rlink_client, ladder_stats, self.logger)
+        self.queue_tracker = QueueTracker(rlink_client, ladder_stats)
         self.map_names = MapNames(GAME_STRINGS_FILE, logger=self.logger)
         self._background_tasks: set[asyncio.Task] = set()
         self.authentication_task = None
@@ -256,6 +305,9 @@ class AoeMatchBot(discord.Client):
         self.active_posts: dict[int, Announcement] = {}
         self.active_posts_file = self.database_file.with_name("active_posts.json")
         self._active_posts_restored = False
+        # Posts of tracked players in the queue, by session ID; saved as well.
+        self.searches: dict[int, SearchPost] = {}
+        self.searches_file = self.database_file.with_name("active_searches.json")
         self.logger.info("Database loaded.")
 
         @self.tree.command(name="join", description=COMMAND_DESC["join"])
@@ -327,11 +379,30 @@ class AoeMatchBot(discord.Client):
         ):
             return await self._test(interaction, mode, MatchState(state))
 
+        @self.tree.command(name="queue", description=COMMAND_DESC["queue"])
+        @discord.app_commands.describe(
+            mode="Game mode, Ranked 1v1 by default",
+            list_players="Also list all searching players in a thread",
+        )
+        @discord.app_commands.choices(
+            mode=[
+                discord.app_commands.Choice(name=name, value=mode.value)
+                for mode, name in QUEUE_MODE_TO_NAME.items()
+            ]
+        )
+        async def queue_callback(
+            interaction: discord.Interaction,
+            mode: str = QueueMode.RANKED_SOLO.value,
+            list_players: bool = False,
+        ):
+            return await self._queue(interaction, QueueMode(mode), list_players)
+
         @self.tree.command(name="list", description=COMMAND_DESC["list"])
         async def list_callback(interaction: discord.Interaction):
             return await self._list_steam_ids(interaction)
 
     async def setup_hook(self):
+        self.add_dynamic_items(QueueModeButton)
         self._start_watchdog()
 
     def _start_watchdog(self):
@@ -463,19 +534,51 @@ class AoeMatchBot(discord.Client):
         if not self._active_posts_restored:
             self._active_posts_restored = True
             await self._restore_active_posts()
+            self._restore_searches()
         self.analysis_task = self.loop.create_task(self._analysis_task())
         self.logger.debug("Started analysis task.")
 
     def _save_active_posts(self):
-        data = [post.to_dict() for post in self.active_posts.values()]
+        self._save_posts(self.active_posts_file, self.active_posts.values())
+
+    def _save_searches(self):
+        posted = [s for s in self.searches.values() if s.messages]
+        self._save_posts(self.searches_file, posted)
+
+    def _save_posts(self, file: Path, posts):
         try:
-            self.active_posts_file.parent.mkdir(exist_ok=True, parents=True)
+            data = [post.to_dict() for post in posts]
+            file.parent.mkdir(exist_ok=True, parents=True)
             # Replaced in one step: a restart must not leave half a file.
-            temp_file = self.active_posts_file.with_suffix(".tmp")
+            temp_file = file.with_suffix(".tmp")
             temp_file.write_text(json.dumps(data))
-            temp_file.replace(self.active_posts_file)
+            temp_file.replace(file)
         except Exception as e:
-            self.logger.error(f"Failed to save the active posts: {e!r}")
+            self.logger.error(f"Failed to save {file.name}: {e!r}")
+
+    def _partial_messages(self, ids: list) -> list[discord.PartialMessage]:
+        return [
+            channel.get_partial_message(message_id)
+            for channel_id, message_id in ids
+            if (channel := self.get_channel(channel_id))
+        ]
+
+    def _restore_searches(self):
+        """Takes up search posts after a restart. If the search is over by
+        now, the next scans delete them."""
+        if not self.searches_file.exists():
+            return
+        try:
+            for entry in json.loads(self.searches_file.read_text()):
+                search = SearchPost(
+                    session=rlink.Lobby(**entry["session"]),
+                    since=entry["since"],
+                    messages=self._partial_messages(entry["messages"]),
+                )
+                if search.messages:
+                    self.searches[search.session.match_id] = search
+        except Exception as e:
+            self.logger.error(f"Failed to restore the search posts: {e!r}")
 
     def _forget_active_post(self, announcement: Announcement):
         if self.active_posts.pop(int(announcement.match.match_id), None):
@@ -493,10 +596,7 @@ class AoeMatchBot(discord.Client):
             return
         for entry in entries:
             try:
-                messages = []
-                for channel_id, message_id in entry["messages"]:
-                    if channel := self.get_channel(channel_id):
-                        messages.append(channel.get_partial_message(message_id))
+                messages = self._partial_messages(entry["messages"])
                 announcement = Announcement(
                     match=rlink.ObservableMatch.from_dict(entry["match"]),
                     messages=messages,
@@ -567,6 +667,8 @@ class AoeMatchBot(discord.Client):
         """One scan: finds lobbies of tracked players, posts them once they
         are ready and updates earlier posts."""
         if not self.database.steam_ids:
+            for search in list(self.searches.values()):
+                self._close_search(search, "nobody is tracked")
             return
         try:
             if state.profile_ids_steam_ids != self.database.steam_ids:
@@ -578,7 +680,11 @@ class AoeMatchBot(discord.Client):
                 state.profile_ids_steam_ids = list(self.database.steam_ids)
             scan_start = time.monotonic()
             lobbies = await self.lobby_scanner.scan(
-                list(state.pending_match_ids | state.unstarted_announcements.keys())
+                list(
+                    state.pending_match_ids
+                    | state.unstarted_announcements.keys()
+                    | self.searches.keys()
+                )
             )
             scan_seconds = time.monotonic() - scan_start
             if scan_seconds > self.LOBBY_SCAN_SLOW_SECONDS:
@@ -595,6 +701,8 @@ class AoeMatchBot(discord.Client):
             self.logger.error(f"Relic Link error: {e!r}")
             return
 
+        if self.queue_tracker.observe(lobbies):
+            self._run_in_background(self._backfill_queue())
         lobbies_by_id = {lobby.match_id: lobby for lobby in lobbies}
         now = time.time()
         for match_id, seen in list(state.first_seen.items()):
@@ -660,6 +768,146 @@ class AoeMatchBot(discord.Client):
                 self._schedule_live_updates(announcement)
             else:
                 state.unstarted_announcements[lobby.match_id] = announcement
+        # Last, so that the posts above have taken over their search posts.
+        await self._update_searches(set(state.profile_ids), lobbies_by_id)
+
+    async def _backfill_queue(self):
+        try:
+            await self.queue_tracker.backfill()
+        except Exception as e:
+            self.logger.warning(f"Failed to load the queue: {e!r}")
+
+    async def _update_searches(
+        self, tracked: set[int], lobbies_by_id: dict[int, rlink.Lobby]
+    ):
+        """Opens posts for tracked players who entered the queue, refreshes
+        them and closes those whose search is over."""
+        now = time.monotonic()
+        for session_id, search in list(self.searches.items()):
+            session = lobbies_by_id.get(session_id)
+            if session is None:
+                search.missed += 1
+                if search.missed >= self.SEARCH_MISSED_SCANS:
+                    self.queue_tracker.forget(session_id)
+                    self._close_search(search, "cancelled")
+                continue
+            search.missed = 0
+            search.session = session
+            match = self.queue_tracker.match_of(session)
+            if not tracked & set(session.profile_ids):
+                self._close_search(search, "no tracked player left")
+            elif session.spectator_delay != SPECTATOR_DELAY_NOT_STARTED:
+                self._close_search(search, "the game started without a post")
+            elif match and match.lobby_type not in self.config.tracked_lobby_types:
+                self._close_search(search, "matched in a mode that is not tracked")
+            elif (
+                match is None
+                and now - search.last_refresh >= self.SEARCH_REFRESH_INTERVAL_SECONDS
+                and not search.lock.locked()
+            ):
+                search.last_refresh = now
+                self._run_in_background(self._refresh_search(search))
+
+        for session in self.queue_tracker.searching_sessions(tracked):
+            session_id = session.match_id
+            if session_id in self.searches:
+                continue
+            if session_id not in lobbies_by_id:
+                # Known from an earlier scan, it may be closed by now.
+                try:
+                    found = await self.rlink_client.get_lobbies_by_match_ids(
+                        [session_id]
+                    )
+                except Exception as e:
+                    self.logger.warning(f"Failed to look up a search: {e!r}")
+                    continue
+                self.queue_tracker.forget(session_id)
+                if not found:
+                    continue
+                self.queue_tracker.observe(found)
+                if self.queue_tracker.searching_sessions(tracked) == []:
+                    continue
+                session = found[0]
+            search = SearchPost(session, since=self.queue_tracker.since(session))
+            search.last_refresh = now
+            self.searches[session_id] = search
+            self._run_in_background(self._refresh_search(search))
+
+    async def _refresh_search(self, search: SearchPost):
+        """Posts the search, or updates its post."""
+        async with search.lock:
+            if search.closed or search.ignored:
+                return
+            try:
+                summary = await self.queue_tracker.search_summary(search.session)
+            except Exception as e:
+                self.logger.warning(f"Failed to load the queue: {e!r}")
+                return
+            # The search may have ended while the queue was loaded.
+            if search.closed:
+                return
+            if search.messages:
+                view = build_search_view(summary, search.since)
+                for message in search.messages:
+                    try:
+                        await message.edit(view=view)
+                    except Exception as e:
+                        self.logger.warning(f"Failed to edit a search post: {e!r}")
+                return
+            lobby_type = MODE_TO_LOBBY_TYPE[summary.party.mode]
+            if lobby_type not in self.config.tracked_lobby_types:
+                search.ignored = True
+                return
+            view = build_search_view(summary, search.since)
+            for channel_id in self.database.channel_ids:
+                channel = self.get_channel(channel_id)
+                if not channel:
+                    continue
+                try:
+                    search.messages.append(await channel.send(view=view))
+                except Exception as e:
+                    self.logger.error(f"Failed to post to channel {channel_id}: {e}")
+            self._save_searches()
+            self.logger.info(
+                f"Search {search.session.match_id} posted to "
+                f"{len(search.messages)} channel(s): {search_log_line(summary)}"
+            )
+
+    def _close_search(self, search: SearchPost, reason: str):
+        """Deletes the post of a search that did not lead to a match post."""
+        self.searches.pop(search.session.match_id, None)
+        # Stops a refresh that is under way before it posts.
+        search.closed = True
+        if not search.ignored:
+            self.logger.info(f"Search {search.session.match_id} ended: {reason}.")
+
+        async def delete():
+            async with search.lock:
+                await self._delete_messages(search.messages)
+                self._save_searches()
+
+        self._run_in_background(delete())
+
+    async def _delete_messages(self, messages: list):
+        for message in messages:
+            try:
+                await message.delete()
+            except discord.NotFound:
+                pass
+            except Exception as e:
+                self.logger.warning(f"Failed to delete a search post: {e!r}")
+
+    async def _take_search_messages(self, profile_ids: list[int]) -> list:
+        """The messages of all searches that led to a match of these players."""
+        messages = []
+        for session_id, search in list(self.searches.items()):
+            if not set(search.session.profile_ids) & set(profile_ids):
+                continue
+            search.closed = True
+            async with search.lock:
+                messages += search.messages
+            self.searches.pop(session_id, None)
+        return messages
 
     async def _update_unstarted_announcements(
         self,
@@ -701,6 +949,7 @@ class AoeMatchBot(discord.Client):
                 continue
             del announcements[match_id]
             self.logger.info(f"Match {match_id} was dodged, marked as cancelled.")
+            self.queue_tracker.match_dodged(match_id)
             await self._update_announcement(announcement, MatchState.DODGED)
 
     async def _update_announcement(self, announcement: Announcement, state: MatchState):
@@ -833,13 +1082,28 @@ class AoeMatchBot(discord.Client):
             if player.profile_id not in tracked_profile_ids
         ]
 
+        # Search posts turn into the match post. Players who searched on their
+        # own can have several in a channel, the others are deleted.
+        search_messages = await self._take_search_messages(
+            [p.profile_id for p in match.players]
+        )
         for channel_id in self.database.channel_ids:
             channel = self.get_channel(channel_id)
             if not channel:
                 self.logger.warning(f"Channel ID {channel_id} not found.")
                 continue
             try:
-                message = await channel.send(view=view)
+                message = next(
+                    (m for m in search_messages if m.channel.id == channel_id), None
+                )
+                if message:
+                    search_messages.remove(message)
+                    try:
+                        await message.edit(view=view)
+                    except discord.NotFound:  # deleted by someone
+                        message = None
+                if message is None:
+                    message = await channel.send(view=view)
             except Exception as e:
                 self.logger.error(f"Failed to post to channel {channel_id}: {e}")
                 continue
@@ -872,6 +1136,9 @@ class AoeMatchBot(discord.Client):
                 else:
                     thread_name = f"⚠️ Large Elo Gap (>{max_diff})"
                 await self._post_alerts(message, thread_name, alerts)
+
+        await self._delete_messages(search_messages)
+        self._save_searches()
 
         if quickplay_task is not None:
 
@@ -930,6 +1197,71 @@ class AoeMatchBot(discord.Client):
         await interaction.response.send_message(
             view=build_match_view(match, state, display=self.stat_display),
             ephemeral=True,
+        )
+
+    async def _queue(
+        self, interaction: discord.Interaction, mode: QueueMode, list_players: bool
+    ):
+        """Posts who is searching and playing; the post stays, unlike other
+        command replies."""
+        # The scan takes several seconds.
+        await interaction.response.defer()
+        try:
+            summary = await self.queue_monitor.summary(mode)
+        except Exception as e:
+            self.logger.error(f"Queue scan failed: {e!r}")
+            await self._reply(
+                interaction, "Could not load the queue, please try again in a minute."
+            )
+            return
+        self.logger.info(
+            f"/queue mode={mode.value} list_players={list_players} by "
+            f"{interaction.user} in #{interaction.channel}: "
+            f"{len(summary.searching)} searching, {len(summary.playing)} playing"
+        )
+        message = await interaction.followup.send(
+            view=build_queue_view(summary), wait=True
+        )
+        if not list_players or not summary.searching:
+            return
+        try:
+            # Follow-up messages are tied to the interaction's webhook; threads
+            # are created by the bot itself.
+            thread = await interaction.channel.get_partial_message(
+                message.id
+            ).create_thread(name=f"Searching: {QUEUE_MODE_TO_NAME[mode]}")
+            for text in queue_player_messages(summary, self.DISCORD_MESSAGE_MAX_LEN):
+                await thread.send(
+                    text,
+                    suppress_embeds=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except (discord.HTTPException, AttributeError, ValueError) as e:
+            # No permission, or a place without threads (DM, inside a thread).
+            self.logger.warning(f"Failed to list searching players: {e!r}")
+            await interaction.followup.send(
+                "Could not create a thread for the player list here.", ephemeral=True
+            )
+
+    async def switch_queue_mode(
+        self, interaction: discord.Interaction, mode: QueueMode
+    ):
+        """A button of a `/queue` post was pressed."""
+        # Loading the queue again takes several seconds once it is outdated.
+        await interaction.response.defer()
+        try:
+            summary = await self.queue_monitor.summary(mode)
+            await interaction.edit_original_response(view=build_queue_view(summary))
+        except Exception as e:
+            self.logger.error(f"Failed to switch the queue post: {e!r}")
+            await interaction.followup.send(
+                "Could not load the queue, please try again in a minute.",
+                ephemeral=True,
+            )
+            return
+        self.logger.info(
+            f"Queue post in #{interaction.channel} switched to {mode.value} "
+            f"by {interaction.user}."
         )
 
     async def _reply(self, interaction: discord.Interaction, content: str):

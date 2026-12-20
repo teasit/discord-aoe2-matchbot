@@ -34,8 +34,9 @@ APP_ID = 813780  # AoE2:DE
 APP_CLIENT_LIB_VER = 190
 
 # Advertisement descriptions (row[8]) of lobbies created by the matchmaker.
-# A SESSION_MATCH_KEY lobby is created when a player enters the queue, an
-# AUTOMATCH lobby once players were matched (before the game is launched).
+# A SESSION_MATCH_KEY lobby is created when a player (or party) enters the
+# queue and stays open until their game is over, an AUTOMATCH lobby once
+# players were matched (before the game is launched).
 LOBBY_DESCRIPTION_AUTOMATCH = "AUTOMATCH"
 LOBBY_DESCRIPTION_QUEUE = "SESSION_MATCH_KEY"
 GET_ADVERTISEMENTS_MAX_IDS = 100
@@ -50,6 +51,8 @@ OPTION_CUSTOM_MAP_FILE = "11"
 # "0" while the matchmaker has not settled the lobby yet (the location is
 # then provisional and may still change), "1" afterwards.
 OPTION_SETTLED = "7"
+# "1" in queue sessions that search Quick Play, "0" for ranked modes.
+OPTION_QUICKPLAY_SESSION = "88"
 MAP_LOCATION_CUSTOM = -2  # custom .rms, file name in OPTION_CUSTOM_MAP_FILE
 PROXY_STEAM_USER_MAX_IDS = 50
 
@@ -252,6 +255,8 @@ class Lobby:
     custom_map_file: str = field(default="")
     # Whether the options (and so the map) are final, see OPTION_SETTLED.
     options_settled: bool = field(default=False)
+    # Only in queue sessions, see OPTION_QUICKPLAY_SESSION.
+    quickplay_session: bool = field(default=False)
     game_type_id: int = field(default=1)
     game_mode_id: int = field(default=0)
     rating_type_id: int = field(default=0)
@@ -307,6 +312,7 @@ class Lobby:
             map_location_id=map_location_id,
             custom_map_file=options.get(OPTION_CUSTOM_MAP_FILE, ""),
             options_settled=options.get(OPTION_SETTLED) == "1",
+            quickplay_session=options.get(OPTION_QUICKPLAY_SESSION) == "1",
             game_type_id=row[7],
             game_mode_id=row[16],
             rating_type_id=row[13],

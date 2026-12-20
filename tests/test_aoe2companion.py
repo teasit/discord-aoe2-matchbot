@@ -193,3 +193,26 @@ async def test_match_start(client):
     assert started == int(datetime(2026, 11, 22, 12, 0, tzinfo=UTC).timestamp())
     client.responses["/matches/5"] = RuntimeError("404")
     assert await client.get_match_start(5) is None
+
+
+async def test_get_ladder(monkeypatch):
+    client = Aoe2CompanionClient()
+    requests = []
+
+    async def get(path, params=None):
+        requests.append((path, params))
+        if len(requests) == 2:
+            raise RuntimeError("offline")
+        time = "1970-01-01T00:01:00.000Z"
+        return {
+            "players": [
+                {"profileId": 1, "rating": 900, "lastMatchTime": time},
+                {"profileId": 2, "rating": None, "lastMatchTime": time},
+            ]
+        }
+
+    monkeypatch.setattr(client, "_get", get)
+    # A failing request only loses its own players.
+    assert await client.get_ladder("qp_rm_1v1", list(range(1, 151))) == {1: (900, 60)}
+    assert [len(p["profile_ids"].split(",")) for _, p in requests] == [100, 50]
+    assert requests[0][0] == "/leaderboards/qp_rm_1v1"

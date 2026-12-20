@@ -52,6 +52,7 @@ def test_all_commands_registered(bot):
         "ban",
         "unban",
         "test",
+        "queue",
     }
     for command in bot.tree.get_commands():
         assert command.description

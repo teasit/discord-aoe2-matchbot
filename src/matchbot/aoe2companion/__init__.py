@@ -18,6 +18,7 @@ API_URL = "https://data.aoe2companion.com/api"
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=5)
 MAPS_CACHE_SECONDS = 24 * 60 * 60
 QUICKPLAY_CACHE_SECONDS = 15 * 60
+LADDER_MAX_IDS = 100
 # aoe2companion allows 16 requests per 10 s (X-RateLimit-* headers) and
 # answers 429 Too Many Requests above that.
 RATE_LIMIT_REQUESTS = 15
@@ -162,6 +163,37 @@ class Aoe2CompanionClient:
             return None
         finished = datetime.fromisoformat(match["finished"].replace("Z", "+00:00"))
         return int(finished.timestamp()), won
+
+    async def get_ladder(
+        self, leaderboard_id: str, profile_ids: list[int]
+    ) -> dict[int, tuple[int, int]]:
+        """Rating and last match timestamp by profile ID; players without a
+        rating on this ladder are left out."""
+        result = {}
+        for i in range(0, len(profile_ids), LADDER_MAX_IDS):
+            chunk = profile_ids[i : i + LADDER_MAX_IDS]
+            try:
+                data = await self._get(
+                    f"/leaderboards/{leaderboard_id}",
+                    {
+                        "profile_ids": ",".join(map(str, chunk)),
+                        "per_page": LADDER_MAX_IDS,
+                    },
+                )
+            except Exception as e:
+                self.logger.warning(f"Failed to load aoe2companion ladder: {e!r}")
+                continue
+            for player in data.get("players") or []:
+                if not player.get("rating") or not player.get("lastMatchTime"):
+                    continue
+                last_match = datetime.fromisoformat(
+                    player["lastMatchTime"].replace("Z", "+00:00")
+                )
+                result[player["profileId"]] = (
+                    player["rating"],
+                    int(last_match.timestamp()),
+                )
+        return result
 
     async def get_quickplay_stats(
         self, profile_ids: list[int]
