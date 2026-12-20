@@ -3,7 +3,7 @@
 ![GitHub Release](https://img.shields.io/github/v/release/teasit/discord-aoe2-matchbot)
 ![Docker Build Status](https://img.shields.io/github/actions/workflow/status/teasit/discord-aoe2-matchbot/docker-image.yml?logo=docker&label=build)
 
-Discord bot that posts Age of Empires II: DE matches of tracked players as soon as they are matched, before the game starts.
+Discord bot that posts Age of Empires II: DE matches of tracked players as soon as they are matched, before the game starts. While they are still in the queue it shows whom they will probably meet.
 
 | Matched, before the game starts | Live, with player numbers | Finished, with the result |
 |:---:|:---:|:---:|
@@ -130,7 +130,22 @@ The row is shown as one line of code under the name, so keep it short: long rows
 | `/set_smurf_max_diff <max_diff>` | Warns in a thread when a player other than the tracked ones is more than this below their all-time high 1v1 Elo, a hint at a smurf account (per channel, `0` = off). |
 | `/ban <player_id> [comment]` | Adds a player to the banlist by SteamID64 or Relic Link profile ID; posts with this player get a warning thread. |
 | `/unban <player_id>` | Removes a player from the banlist (SteamID64 or Relic Link profile ID). |
+| `/queue [mode] [list_players]` | Shows how many players are searching and playing a matchmade game, with their Elo distribution (Ranked 1v1 by default). `list_players` also lists everyone who is searching in a thread. See [Queue](#queue). |
 | `/test [mode] [state]` | Shows an example match (1v1 to 4v4 of Ranked, Quick Play or Empire Wars; matched, live, finished or dodged) with your [stat template](#stat-template), visible only to you. |
+
+### Queue
+
+As soon as a tracked player enters the queue, the bot posts who they will probably meet: their party, the players and parties with a similar Elo and an Elo distribution of the queue, updated every 10 seconds. When the match is found, the same message becomes the match post. When the search is cancelled, it is deleted. Discord only notifies about new messages, so you are notified when the search starts, not when the match is found.
+
+The game does not reveal everything about the queue:
+
+- **Mode:** only whether a player searches Quick Play or a ranked mode is known. 1v1, team or Empire Wars is guessed from the ladder they last played on, so expect some players in the wrong mode. A search is only posted if the guessed mode is one of the tracked lobby types.
+- **Match size:** unknown. A party of three searches 3v3 or 4v4, a single player any size.
+- **Likely opponents** are those whose Elo is as close as it usually is in real matches (in Ranked 1v1, 90 % are within 55). Parties count with their average Elo.
+
+`/queue` shows the whole queue without searching yourself. The buttons switch between Ranked, Empire Wars, Quick Play and all modes, and between 1v1 and team games; anyone in the channel can use them. Pressing the selected one refreshes the numbers. It scans the matchmaking lobbies of about the last 20 minutes, which takes several seconds; the result is reused for a minute. *Playing* are players in games that started within that time, longer running games are missing. *All modes* shows the Ranked 1v1 rating.
+
+Anyone in the channel can read the player list of `list_players`, so it is only posted when asked for.
 
 ## License
 

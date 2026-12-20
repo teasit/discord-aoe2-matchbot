@@ -14,7 +14,7 @@ Steam ──encrypted app ticket──▶ Relic Link login ──session──�
 1. **Login.** A Steam account that owns AoE2:DE gets an *encrypted app ticket* for the game. Relic Link (World's Edge, `aoe-api.worldsedgelink.com`) exchanges it for a session. The session expires after a few minutes, so the bot logs in again every 3 minutes. Nothing of the game is installed.
 2. **Pre-match detection.** Match ids are sequential across all lobbies, and `getAdvertisements` returns lobbies that have not started yet. Scanning a window of ids around the newest one finds matchmade lobbies seconds to minutes before the game launches. That is why posts appear as *Matched*, before the game starts.
 3. **Enrichment.** Relic Link provides players, ratings and the lobby options; the real map is decoded from those options. [aoe2companion](https://data.aoe2companion.com/api) adds what Relic lacks: map images, Quick Play win rates, in-game player colours and match results.
-4. **Posting.** Every match is one Discord message (a Components V2 card) that is edited as the match goes from *Matched* to *Live* (or *Dodged*) to *Finished*.
+4. **Posting.** Every match is one Discord message (a Components V2 card). It is posted when a tracked player enters the queue (*Searching*, deleted if cancelled) and edited as the match goes from *Matched* to *Live* (or *Dodged*) to *Finished*.
 
 API references: [Relic Link community wiki](https://wiki.librematch.org/rlink/community/start), [OpenAPI spec](https://github.com/librematch/librematch-rlink_client/blob/main/openapi.yaml).
 
@@ -29,6 +29,7 @@ API references: [Relic Link community wiki](https://wiki.librematch.org/rlink/co
 | `matchbot/maps` | Map string id → name, from the game's string table (downloaded from Steam, refreshed daily) with a bundled fallback. |
 | `matchbot/ui` | Renders the match card from a match and its state; no Discord state. |
 | `matchbot/statdisplay` | The user's Liquid stat row template (`MATCHBOT_STAT_TEMPLATE`) and legend (`MATCHBOT_STAT_LEGEND`): variables, validation, fallback to the default. |
+| `matchbot/queue` | Who is searching, for `/queue` and the searching stage of posts: following the queue, mode guess, ratings and likely opponents. |
 | `matchbot/config` | Loads `config.yaml` (which lobby types are posted). |
 
 Modules are imported as `matchbot.*` because the bot runs from `src/`; there is no package install.

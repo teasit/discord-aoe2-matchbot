@@ -61,6 +61,8 @@ def advertisement_row(
     map_file: str = "arabia.rms",
     start: int | None = None,
     region: str = "westeurope",
+    delay: int = 120,
+    quickplay_session: bool = False,
 ) -> list:
     """A getAdvertisements row; `players` are (profile id, team) pairs."""
     options = {}
@@ -69,6 +71,8 @@ def advertisement_row(
     if custom_map_file is not None:
         options[rlink.OPTION_CUSTOM_MAP_FILE] = custom_map_file
     options[rlink.OPTION_SETTLED] = "1" if settled else "0"
+    if quickplay_session:
+        options[rlink.OPTION_QUICKPLAY_SESSION] = "1"
     row: list = [None] * 27
     row[0] = match_id
     row[7] = 1  # game type
@@ -78,7 +82,7 @@ def advertisement_row(
     row[13] = 2  # rating type
     row[16] = game_mode_id
     row[17] = [[match_id, pid, -1, 0, 0, team] for pid, team in players]
-    row[21] = 120  # spectator delay
+    row[21] = delay  # spectator delay
     row[24] = start
     row[25] = region
     row[26] = "West Europe"
@@ -142,6 +146,9 @@ class FakeRelicLink:
         # profile id -> UserStats template for get_match_from_lobby
         self.player_stats: dict[int, UserStats] = {}
         self.find_profiles_calls = 0
+        # Lobbies by match id, for get_lobbies_by_match_ids.
+        self.lobbies: dict[int, Lobby] = {}
+        self.looked_up: list[list[int]] = []
         self.fail_find_profiles: Exception | None = None
 
     def add_player(self, profile_id, steam_id=None, name=None, **stat_kwargs):
@@ -158,6 +165,10 @@ class FakeRelicLink:
         return [
             self.steam_to_profile[s] for s in steam_ids if s in self.steam_to_profile
         ]
+
+    async def get_lobbies_by_match_ids(self, match_ids):
+        self.looked_up.append(list(match_ids))
+        return [self.lobbies[i] for i in match_ids if i in self.lobbies]
 
     async def get_profiles(self, profile_ids):
         return [self.profiles[p] for p in profile_ids if p in self.profiles]
@@ -208,6 +219,8 @@ class FakeAoe2Companion:
     def __init__(self):
         self.maps = {"Arabia": "https://img/arabia.png"}
         self.quickplay: dict[int, QuickPlayStats] = {}
+        # leaderboard id -> profile id -> (rating, last match timestamp)
+        self.ladders: dict[str, dict[int, tuple[int, int]]] = {}
         self.colors: dict[int, int] | None = None
         self.result: tuple[int, dict[int, bool]] | None = None
         self.start: int | None = None
@@ -223,6 +236,10 @@ class FakeAoe2Companion:
         if self.quickplay_gate is not None:
             await self.quickplay_gate.wait()
         return {p: s for p, s in self.quickplay.items() if p in profile_ids}
+
+    async def get_ladder(self, leaderboard_id, profile_ids):
+        ladder = self.ladders.get(leaderboard_id, {})
+        return {p: ladder[p] for p in profile_ids if p in ladder}
 
     async def get_player_colors(self, match_id):
         return self.colors
@@ -264,7 +281,7 @@ class FakeThread:
         self.name = name
         self.sent: list[str] = []
 
-    async def send(self, text):
+    async def send(self, text, suppress_embeds=False, allowed_mentions=None):
         self.sent.append(text)
 
 
@@ -348,12 +365,22 @@ class FakeResponse:
 
 
 class FakeFollowup:
-    def __init__(self):
+    def __init__(self, channel=None):
+        self.channel = channel
         self.messages: list[FakeMessage] = []
 
-    async def send(self, content, suppress_embeds=False, wait=False):
-        message = FakeMessage(content=content)
+    async def send(
+        self,
+        content=None,
+        suppress_embeds=False,
+        wait=False,
+        view=None,
+        ephemeral=False,
+    ):
+        message = FakeMessage(self.channel, content, view)
         self.messages.append(message)
+        if self.channel is not None:
+            self.channel.messages.append(message)
         return message
 
 
@@ -364,8 +391,9 @@ class FakeInteraction:
         self.command = SimpleNamespace(name=command)
         self.data = {"options": [{"name": k, "value": v} for k, v in options.items()]}
         self.response = FakeResponse()
-        self.followup = FakeFollowup()
+        self.followup = FakeFollowup(channel)
         self.original_deleted = False
+        self.original_views: list = []
 
     @property
     def replies(self) -> list[str]:
@@ -378,6 +406,9 @@ class FakeInteraction:
 
     async def delete_original_response(self):
         self.original_deleted = True
+
+    async def edit_original_response(self, view=None):
+        self.original_views.append(view)
 
 
 # --- The bot ------------------------------------------------------------------
@@ -416,3 +447,35 @@ async def drain(bot):
 
     while bot._background_tasks:
         await asyncio.gather(*list(bot._background_tasks))
+
+
+def queue_session(match_id, *profile_ids, delay=180, quickplay=False) -> Lobby:
+    """The lobby of a party in the queue."""
+    return make_lobby(
+        match_id,
+        [(p, -1) for p in profile_ids],
+        description=rlink.LOBBY_DESCRIPTION_QUEUE,
+        game_mode_id=1,
+        map_location=None,
+        delay=delay,
+        quickplay_session=quickplay,
+    )
+
+
+@pytest.fixture
+def ladder_stats(monkeypatch):
+    """Ranked ladder stats by profile id; requested ids in `.requested`."""
+    from matchbot import queue
+
+    class Stats(dict):
+        requested: list
+
+    stats = Stats()
+    stats.requested = []
+
+    async def fetch(profile_ids):
+        stats.requested.append(profile_ids)
+        return {p: stats[p] for p in profile_ids if p in stats}
+
+    monkeypatch.setattr(queue, "fetch_ladder_stats", fetch)
+    return stats

@@ -3,10 +3,18 @@
 import re
 import time
 from enum import StrEnum
+from statistics import median
 
 import discord
 from discord import ui
 
+from matchbot.queue import (
+    Party,
+    QueueMode,
+    QueuePlayer,
+    QueueSummary,
+    SearchSummary,
+)
 from matchbot.rlink import (
     MATCH_TYPE_ID_TO_LOBBY_TYPE,
     LeaderboardStats,
@@ -348,4 +356,274 @@ def sample_match(game_mode_id: int, state: MatchState, now: int | None = None):
         start_timestamp=now - 25 * 60 if started else 0,
         finish_timestamp=now if state == MatchState.FINISHED else 0,
         server_region_code="westeurope",
+    )
+
+
+QUEUE_MODE_TO_NAME = {
+    QueueMode.RANKED_SOLO: "Ranked 1v1",
+    QueueMode.RANKED_TEAM: "Ranked Team",
+    QueueMode.EMPIRE_WARS_SOLO: "Empire Wars 1v1",
+    QueueMode.EMPIRE_WARS_TEAM: "Empire Wars Team",
+    QueueMode.QUICKPLAY_SOLO: "Quick Play 1v1",
+    QueueMode.QUICKPLAY_TEAM: "Quick Play Team",
+    QueueMode.ALL: "All modes",
+}
+# Match sizes a party of this many players can search in the team modes. In
+# December 2026, 78 % of the parties of two and 84 % of those of three played
+# their own size.
+TEAM_SIZES = {
+    1: "2v2, 3v3 or 4v4",
+    2: "Probably 2v2, maybe 3v3 or 4v4",
+    3: "Probably 3v3, maybe 4v4",
+    4: "4v4",
+}
+SEARCH_LIST_MAX = 8
+TEAM_MODES = (
+    QueueMode.RANKED_TEAM,
+    QueueMode.EMPIRE_WARS_TEAM,
+    QueueMode.QUICKPLAY_TEAM,
+)
+# Buttons of `/queue`: type -> its 1v1 and team mode.
+QUEUE_TYPES = {
+    "Ranked": (QueueMode.RANKED_SOLO, QueueMode.RANKED_TEAM),
+    "Empire Wars": (QueueMode.EMPIRE_WARS_SOLO, QueueMode.EMPIRE_WARS_TEAM),
+    "Quick Play": (QueueMode.QUICKPLAY_SOLO, QueueMode.QUICKPLAY_TEAM),
+}
+ELO_BIN_WIDTH = 200
+ELO_BIN_MIN = 600  # everything below is one bin
+ELO_BIN_MAX = 2000  # and everything from here on
+ELO_BAR_WIDTH = 12
+
+
+def elo_histogram(
+    searching: list[int], playing: list[int] | None = None, you: int | None = None
+) -> str:
+    """Text chart, one row per Elo range: a bar for all players, then the
+    numbers of searching and (unless None) playing ones. The range of the
+    rating `you` is marked. Empty without ratings."""
+
+    def bin_of(rating: int) -> int:
+        if rating < ELO_BIN_MIN:
+            return ELO_BIN_MIN - ELO_BIN_WIDTH
+        return min(rating // ELO_BIN_WIDTH * ELO_BIN_WIDTH, ELO_BIN_MAX)
+
+    counts: dict[int, list[int]] = {}
+    for index, ratings in enumerate((searching, playing or [])):
+        for rating in ratings:
+            counts.setdefault(bin_of(rating), [0, 0])[index] += 1
+    if not counts:
+        return ""
+    largest = max(sum(c) for c in counts.values())
+    lines = []
+    if playing is not None:
+        lines.append(f"{'Elo':<5} {'':<{ELO_BAR_WIDTH}} {'Search':>6} {'Play':>4}")
+    for start in range(min(counts), max(counts) + 1, ELO_BIN_WIDTH):
+        in_search, in_game = counts.get(start, (0, 0))
+        total = in_search + in_game
+        label = f"<{ELO_BIN_MIN}" if start < ELO_BIN_MIN else f"{start}+"
+        # Never an empty bar for a range that has players.
+        bar = "█" * max(round(total / largest * ELO_BAR_WIDTH), min(total, 1))
+        if playing is None:
+            marker = " ◀ you" if you and bin_of(you) == start else ""
+            lines.append(f"{label:<5} {bar:<{ELO_BAR_WIDTH}} {in_search:>3}{marker}")
+        else:
+            lines.append(
+                f"{label:<5} {bar:<{ELO_BAR_WIDTH}} {in_search:>6} {in_game:>4}"
+            )
+    return "\n".join(lines)
+
+
+class QueueModeButton(
+    ui.DynamicItem[ui.Button],
+    template=r"queue:(?P<row>type|size):(?P<mode>[a-z0-9_]+)",
+):
+    """Switches a `/queue` post to another mode. The mode is in the custom id,
+    so the buttons of old posts still work after a restart."""
+
+    def __init__(
+        self,
+        row: str,
+        mode: QueueMode,
+        label: str = "",
+        selected: bool = False,
+        disabled: bool = False,
+    ):
+        # Both rows can lead to the same mode, but ids must be unique.
+        super().__init__(
+            ui.Button(
+                label=label or QUEUE_MODE_TO_NAME[mode],
+                style=discord.ButtonStyle.primary
+                if selected
+                else discord.ButtonStyle.secondary,
+                custom_id=f"queue:{row}:{mode.value}",
+                disabled=disabled,
+            )
+        )
+        self.mode = mode
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["row"], QueueMode(match["mode"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.client.switch_queue_mode(interaction, self.mode)
+
+
+def queue_buttons(mode: QueueMode) -> list[ui.ActionRow]:
+    """One row for the type and one for the size. Changing the type keeps the
+    size; pressing the selected button refreshes the post."""
+    team = mode in TEAM_MODES
+    types = [
+        QueueModeButton("type", modes[team], label, selected=mode in modes)
+        for label, modes in QUEUE_TYPES.items()
+    ]
+    types.append(
+        QueueModeButton("type", QueueMode.ALL, "All", selected=mode == QueueMode.ALL)
+    )
+    solo_mode, team_mode = next(
+        (modes for modes in QUEUE_TYPES.values() if mode in modes),
+        QUEUE_TYPES["Ranked"],
+    )
+    disabled = mode == QueueMode.ALL
+    sizes = [
+        QueueModeButton("size", solo_mode, "1v1", mode == solo_mode, disabled),
+        QueueModeButton("size", team_mode, "Team", mode == team_mode, disabled),
+    ]
+    return [ui.ActionRow(*types), ui.ActionRow(*sizes)]
+
+
+def build_queue_view(summary: QueueSummary) -> ui.LayoutView:
+    """The `/queue` card: numbers and Elo distribution."""
+    searching = [p.rating for p in summary.searching if p.rating]
+    playing = [p.rating for p in summary.playing if p.rating]
+    window = max(1, round(summary.window_seconds / 60))
+    lines = [
+        f"### {QUEUE_MODE_TO_NAME[summary.mode]} · who is online",
+        f":mag: **{len(summary.searching)}** searching · "
+        f":crossed_swords: **{len(summary.playing)}** in games of the last {window} min",
+    ]
+    ratings = sorted(searching + playing)
+    if ratings:
+        lines.append(f"Median Elo **{round(median(ratings))}**")
+        lines.append(f"```\n{elo_histogram(searching, playing)}\n```")
+    notes = []
+    if summary.mode == QueueMode.ALL:
+        notes.append("Elo is the Ranked 1v1 rating.")
+    unrated = len(summary.searching) + len(summary.playing) - len(ratings)
+    if unrated:
+        notes.append(f"{unrated} without rating.")
+    if summary.mode != QueueMode.ALL:
+        notes.append(
+            "The game does not reveal the searched mode, it is guessed from "
+            "the last game."
+        )
+    lines.append(f"-# <t:{summary.taken_at}:R> · {' '.join(notes)}".rstrip(" ·"))
+    view = ui.LayoutView(timeout=None)
+    view.add_item(
+        ui.Container(
+            ui.TextDisplay("\n".join(lines)),
+            *queue_buttons(summary.mode),
+            accent_colour=discord.Colour.blurple(),
+        )
+    )
+    return view
+
+
+def queue_player_line(player: QueuePlayer, show_mode: bool) -> str:
+    rating = str(player.rating) if player.rating else "----"
+    minutes = player.searching_seconds // 60
+    details = [f"{minutes} min" if minutes else "<1 min"]
+    if player.party_size > 1:
+        details.append(f"party of {player.party_size}")
+    if show_mode and player.mode:
+        details.append(QUEUE_MODE_TO_NAME[player.mode])
+    return f"`{rating:>4}` {queue_player_link(player)} · {' · '.join(details)}"
+
+
+def queue_player_messages(summary: QueueSummary, max_length: int) -> list[str]:
+    """All searching players, highest rated first, split into messages."""
+    players = sorted(summary.searching, key=lambda p: (-(p.rating or 0), p.name or ""))
+    messages: list[str] = []
+    for player in players:
+        line = queue_player_line(player, show_mode=summary.mode == QueueMode.ALL)
+        if messages and len(messages[-1]) + 1 + len(line) <= max_length:
+            messages[-1] += f"\n{line}"
+        else:
+            messages.append(line)
+    return messages
+
+
+def queue_player_link(player: QueuePlayer) -> str:
+    url = f"{AOE2INSIGHTS_URL}/user/relic/{player.profile_id}/"
+    return f"[{escape_name(player.name)}]({url})"
+
+
+def party_line(party: Party, own_rating: int) -> str:
+    """`1121` A, B, C · +3 · 1 min"""
+    gap = party.rating - own_rating
+    sign = "+" if gap > 0 else "−" if gap < 0 else "±"
+    names = ", ".join(queue_player_link(p) for p in party.players)
+    minutes = party.searching_seconds // 60
+    waiting = f"{minutes} min" if minutes else "<1 min"
+    return f"`{party.rating:>4}` {names} · **{sign}{abs(gap)}** · {waiting}"
+
+
+def build_search_view(summary: SearchSummary, since: int) -> ui.LayoutView:
+    """The searching stage of a match post: the party and whom it will
+    probably meet. `since` is when the search started."""
+    party = summary.party
+    size = len(party.players)
+    team_mode = party.mode in TEAM_MODES
+    title = f"### {QUEUE_MODE_TO_NAME[party.mode]}"
+    if size > 1:
+        title += f" · party of {size}"
+    note = TEAM_SIZES.get(size, "") if team_mode else "Guessed from the last game"
+    top = f"{title}\n-# {note}\n:mag: **Searching** since <t:{since}:R>"
+
+    own_lines = [
+        f"`{p.rating or '----':>4}` {queue_player_link(p)}" for p in party.players
+    ]
+    if size > 1 and party.rating:
+        own_lines.append(f"-# Average Elo {party.rating}")
+    items: list[ui.Item] = [
+        ui.TextDisplay(top),
+        ui.Separator(),
+        ui.TextDisplay("\n".join(own_lines)),
+        ui.Separator(),
+    ]
+
+    lines = []
+    left = SEARCH_LIST_MAX
+    # Single parties are only a part of a team, so they are not called likely.
+    names = (
+        ("Closest in Elo", "Within the usual range")
+        if team_mode
+        else ("Very likely opponents", "Likely opponents")
+    )
+    for name, parties in zip(names, (summary.very_likely, summary.likely), strict=True):
+        if parties and left > 0:
+            lines.append(f"**{name}**")
+            lines += [party_line(p, party.rating) for p in parties[:left]]
+            left -= len(parties)
+    if left < 0:
+        lines.append(f"-# {-left} more in range")
+    if not party.rating:
+        lines.append("No rating yet, so likely opponents are unknown.")
+    elif not lines:
+        lines.append("Nobody with a similar Elo is searching right now.")
+    items.append(ui.TextDisplay("\n".join(lines)))
+
+    chart = elo_histogram(summary.ratings, you=party.rating)
+    footer = f"-# {summary.searching_count} players searching this mode"
+    items.append(ui.TextDisplay(f"```\n{chart}\n```\n{footer}" if chart else footer))
+    view = ui.LayoutView(timeout=None)
+    view.add_item(ui.Container(*items, accent_colour=discord.Colour.blurple()))
+    return view
+
+
+def search_log_line(summary: SearchSummary) -> str:
+    names = ", ".join(p.name or "Unknown" for p in summary.party.players)
+    return (
+        f"{QUEUE_MODE_TO_NAME[summary.party.mode]}, {names}, "
+        f"{len(summary.very_likely) + len(summary.likely)} likely opponents"
     )
