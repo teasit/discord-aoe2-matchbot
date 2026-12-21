@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/teasit/discord-aoe2-matchbot/compare/v1.2.3...v1.3.0) (2026-12-21)
+
+
+### Features
+
+* show likely opponents while tracked players are in the queue ([b4ea3fe](https://github.com/teasit/discord-aoe2-matchbot/commit/b4ea3fec3ef4b3b3f13a469e33f7ea6d9bf85d28))
+
 ## [1.2.3](https://github.com/teasit/discord-aoe2-matchbot/compare/v1.2.2...v1.2.3) (2026-12-16)
 
 
